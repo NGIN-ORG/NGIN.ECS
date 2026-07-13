@@ -1,12 +1,10 @@
 /// @file QueryBasicTests.cpp
 /// @brief Query iteration, optional terms, and entity-aware access.
 
-#include <boost/ut.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <NGIN/ECS/World.hpp>
 #include <NGIN/ECS/Query.hpp>
-
-using namespace boost::ut;
 
 namespace
 {
@@ -29,8 +27,8 @@ namespace
     };
 }
 
-suite<"NGIN::ECS::Query"> querySuite = [] {
-  "Move_Query_Updates_Transforms_And_Exposes_Entity"_test = [] {
+TEST_CASE("Queries update transforms and expose entities", "[ECS][Query]")
+{
     NGIN::ECS::World world;
     NGIN::Containers::Vector<NGIN::ECS::EntityId> entities;
 
@@ -48,7 +46,7 @@ suite<"NGIN::ECS::Query"> querySuite = [] {
       transform.y += velocity.vy * 2.0f;
       transform.z += velocity.vz * 2.0f;
       row.MarkChanged<Transform>();
-      expect(world.IsAlive(row.Entity()));
+      CHECK(world.IsAlive(row.Entity()));
     });
 
     bool ok = true;
@@ -60,10 +58,11 @@ suite<"NGIN::ECS::Query"> querySuite = [] {
              transform.y == 4.0f &&
              transform.z == 6.0f;
     }
-    expect(ok);
-  };
+    CHECK(ok);
+}
 
-  "Optional_And_WithWithout_Terms_Filter_Correctly"_test = [] {
+TEST_CASE("Optional, With, and Without terms filter correctly", "[ECS][Query]")
+{
     NGIN::ECS::World world;
 
     const auto withVelocity    = world.Spawn(Transform{1, 0, 0}, Velocity{1, 0, 0}, PlayerTag{});
@@ -90,18 +89,17 @@ suite<"NGIN::ECS::Query"> querySuite = [] {
         if (velocity)
         {
             ++withOptionalVelocity;
-            expect(entity == withVelocity);
+            CHECK(entity == withVelocity);
         }
         else
         {
             ++withoutOptionalVelocity;
-            expect(entity == withoutVelocity);
+            CHECK(entity == withoutVelocity);
         }
       }
     });
 
-    expect(eq(matched, 2_u));
-    expect(eq(withOptionalVelocity, 1_u));
-    expect(eq(withoutOptionalVelocity, 1_u));
-  };
-};
+    CHECK(matched == 2U);
+    CHECK(withOptionalVelocity == 1U);
+    CHECK(withoutOptionalVelocity == 1U);
+}

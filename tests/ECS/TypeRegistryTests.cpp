@@ -1,11 +1,9 @@
 /// @file TypeRegistryTests.cpp
 /// @brief Tests for component type description and TypeId.
 
-#include <boost/ut.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <NGIN/ECS/TypeRegistry.hpp>
-
-using namespace boost::ut;
 
 namespace
 {
@@ -25,34 +23,34 @@ namespace
     struct TagType {};
 }
 
-suite<"NGIN::ECS::TypeRegistry"> typeSuite = [] {
-  "TypeId_Unique"_test = [] {
+TEST_CASE("Type IDs are unique", "[ECS][TypeRegistry]")
+{
     const auto id1 = NGIN::ECS::GetTypeId<PODType>();
     const auto id2 = NGIN::ECS::GetTypeId<NonPOD>();
-    expect(id1 != id2);
-  };
+    CHECK(id1 != id2);
+}
 
-  "Describe_POD_NonPOD_Tag"_test = [] {
+TEST_CASE("Component descriptions distinguish POD, non-POD, and tags", "[ECS][TypeRegistry]")
+{
     const auto i1 = NGIN::ECS::DescribeComponent<PODType>();
-    expect(i1.IsPOD);
-    expect(!i1.IsEmpty);
-    expect(i1.IsBitwiseRelocatable);
-    expect(i1.CopyConstruct != nullptr);
-    expect(i1.MoveConstruct != nullptr);
-    expect(i1.RelocateConstruct != nullptr);
-    expect(eq(i1.Size, sizeof(PODType)));
-    expect(eq(i1.Align, alignof(PODType)));
+    CHECK(i1.IsPOD);
+    CHECK_FALSE(i1.IsEmpty);
+    CHECK(i1.IsBitwiseRelocatable);
+    CHECK(i1.CopyConstruct != nullptr);
+    CHECK(i1.MoveConstruct != nullptr);
+    CHECK(i1.RelocateConstruct != nullptr);
+    CHECK(i1.Size == sizeof(PODType));
+    CHECK(i1.Align == alignof(PODType));
 
     const auto i2 = NGIN::ECS::DescribeComponent<NonPOD>();
-    expect(!i2.IsPOD);
-    expect(!i2.IsEmpty);
-    expect(i2.CopyConstruct != nullptr);
-    expect(i2.MoveConstruct != nullptr);
-    expect(i2.RelocateConstruct != nullptr);
-    expect(i2.Destroy != nullptr);
+    CHECK_FALSE(i2.IsPOD);
+    CHECK_FALSE(i2.IsEmpty);
+    CHECK(i2.CopyConstruct != nullptr);
+    CHECK(i2.MoveConstruct != nullptr);
+    CHECK(i2.RelocateConstruct != nullptr);
+    CHECK(i2.Destroy != nullptr);
 
     const auto tag = NGIN::ECS::DescribeComponent<TagType>();
-    expect(tag.IsEmpty);
-    expect(eq(tag.Size, sizeof(TagType)));
-  };
-};
+    CHECK(tag.IsEmpty);
+    CHECK(tag.Size == sizeof(TagType));
+}

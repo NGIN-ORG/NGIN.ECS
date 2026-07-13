@@ -1,12 +1,10 @@
 /// @file ChangeDetectionTests.cpp
 /// @brief Row-granular Added<> and Changed<> query coverage.
 
-#include <boost/ut.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <NGIN/ECS/World.hpp>
 #include <NGIN/ECS/Query.hpp>
-
-using namespace boost::ut;
 
 namespace
 {
@@ -20,8 +18,8 @@ namespace
     };
 }
 
-suite<"NGIN::ECS::ChangeDetection"> changeSuite = [] {
-  "Added_Is_RowGranular_For_Mixed_Old_And_New_Rows"_test = [] {
+TEST_CASE("Added is row granular for mixed old and new rows", "[ECS][ChangeDetection]")
+{
     NGIN::ECS::World world;
 
     for (int i = 0; i < 8; ++i)
@@ -38,15 +36,16 @@ suite<"NGIN::ECS::ChangeDetection"> changeSuite = [] {
     NGIN::UIntSize recentAdds = 0;
     NGIN::ECS::Query<NGIN::ECS::Added<Tag>> recentQuery {world};
     recentQuery.ForEach([&](const NGIN::ECS::RowView&) { ++recentAdds; });
-    expect(eq(recentAdds, 3_u));
+    CHECK(recentAdds == 3U);
 
     NGIN::UIntSize allAdds = 0;
     NGIN::ECS::Query<NGIN::ECS::Added<Tag>> sinceStartQuery {world, 0};
     sinceStartQuery.ForEach([&](const NGIN::ECS::RowView&) { ++allAdds; });
-    expect(eq(allAdds, 11_u));
-  };
+    CHECK(allAdds == 11U);
+}
 
-  "Added_Tracks_Component_Add_Migration_Per_Entity"_test = [] {
+TEST_CASE("Added tracks component migration per entity", "[ECS][ChangeDetection]")
+{
     NGIN::ECS::World world;
 
     const auto untouched = world.Spawn(Transform{1});
@@ -65,12 +64,13 @@ suite<"NGIN::ECS::ChangeDetection"> changeSuite = [] {
       sawUntouched = sawUntouched || row.Entity() == untouched;
     });
 
-    expect(eq(addedCount, 1_u));
-    expect(sawTagged);
-    expect(!sawUntouched);
-  };
+    CHECK(addedCount == 1U);
+    CHECK(sawTagged);
+    CHECK_FALSE(sawUntouched);
+}
 
-  "Changed_Is_RowGranular_And_Explicit"_test = [] {
+TEST_CASE("Changed is row granular and explicit", "[ECS][ChangeDetection]")
+{
     NGIN::ECS::World world;
     NGIN::Containers::Vector<NGIN::ECS::EntityId> entities;
 
@@ -95,14 +95,13 @@ suite<"NGIN::ECS::ChangeDetection"> changeSuite = [] {
       sawFour = sawFour || row.Entity() == entities[4];
     });
 
-    expect(eq(changedCount, 2_u));
-    expect(sawOne);
-    expect(sawFour);
+    CHECK(changedCount == 2U);
+    CHECK(sawOne);
+    CHECK(sawFour);
 
     world.NextEpoch();
     changedCount = 0;
     NGIN::ECS::Query<NGIN::ECS::Changed<Transform>> nextFrameQuery {world};
     nextFrameQuery.ForEach([&](const NGIN::ECS::RowView&) { ++changedCount; });
-    expect(eq(changedCount, 0_u));
-  };
-};
+    CHECK(changedCount == 0U);
+}

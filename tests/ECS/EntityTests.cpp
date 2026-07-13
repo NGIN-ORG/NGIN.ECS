@@ -1,13 +1,11 @@
 /// @file EntityTests.cpp
 /// @brief Tests for entity IDs, liveness, and immediate storage removal.
 
-#include <boost/ut.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <NGIN/ECS/Entity.hpp>
 #include <NGIN/ECS/World.hpp>
 #include <NGIN/ECS/Query.hpp>
-
-using namespace boost::ut;
 
 namespace
 {
@@ -20,34 +18,36 @@ namespace
     static_assert(!std::is_copy_assignable_v<NGIN::ECS::World>);
 }
 
-suite<"NGIN::ECS::Entity"> entitySuite = [] {
-  "PackUnpack"_test = [] {
+TEST_CASE("Entity IDs pack and unpack", "[ECS][Entity]")
+{
     const auto id = NGIN::ECS::MakeEntityId(0x1234ABCDULL, static_cast<NGIN::UInt16>(42));
-    expect(eq(NGIN::ECS::GetEntityIndex(id), 0x1234ABCDULL));
-    expect(eq(static_cast<NGIN::UInt16>(NGIN::ECS::GetEntityGeneration(id)), static_cast<NGIN::UInt16>(42)));
-  };
+    CHECK(NGIN::ECS::GetEntityIndex(id) == 0x1234ABCDULL);
+    CHECK(static_cast<NGIN::UInt16>(NGIN::ECS::GetEntityGeneration(id)) == static_cast<NGIN::UInt16>(42));
+}
 
-  "Allocator_Create_Destroy_Recycle"_test = [] {
+TEST_CASE("Entity allocator creates, destroys, and recycles", "[ECS][Entity]")
+{
     NGIN::ECS::World world;
 
     const auto e1 = world.Spawn();
     const auto e2 = world.Spawn();
-    expect(world.IsAlive(e1));
-    expect(world.IsAlive(e2));
-    expect(eq(world.AliveCount(), 2ULL));
+    CHECK(world.IsAlive(e1));
+    CHECK(world.IsAlive(e2));
+    CHECK(world.AliveCount() == 2ULL);
 
     world.Despawn(e1);
-    expect(!world.IsAlive(e1));
-    expect(eq(world.AliveCount(), 1ULL));
+    CHECK_FALSE(world.IsAlive(e1));
+    CHECK(world.AliveCount() == 1ULL);
 
     const auto e3 = world.Spawn();
-    expect(eq(NGIN::ECS::GetEntityIndex(e3), 0ULL));
-    expect(eq(NGIN::ECS::GetEntityGeneration(e3), static_cast<NGIN::UInt16>(2)));
-    expect(world.IsAlive(e3));
-    expect(!world.IsAlive(e1));
-  };
+    CHECK(NGIN::ECS::GetEntityIndex(e3) == 0ULL);
+    CHECK(NGIN::ECS::GetEntityGeneration(e3) == static_cast<NGIN::UInt16>(2));
+    CHECK(world.IsAlive(e3));
+    CHECK_FALSE(world.IsAlive(e1));
+}
 
-  "Despawn_Removes_Row_Immediately"_test = [] {
+TEST_CASE("Despawn removes rows immediately", "[ECS][Entity]")
+{
     NGIN::ECS::World world;
 
     const auto dead  = world.Spawn(Transform{1});
@@ -64,19 +64,20 @@ suite<"NGIN::ECS::Entity"> entitySuite = [] {
       sawDead  = sawDead || row.Entity() == dead;
     });
 
-    expect(eq(count, 1_u));
-    expect(sawAlive);
-    expect(!sawDead);
-    expect(!world.TryGet<Transform>(dead));
-    expect(world.TryGet<Transform>(alive) != nullptr);
-  };
+    CHECK(count == 1U);
+    CHECK(sawAlive);
+    CHECK_FALSE(sawDead);
+    CHECK(world.TryGet<Transform>(dead) == nullptr);
+    CHECK(world.TryGet<Transform>(alive) != nullptr);
+}
 
-  "Clear_Removes_All_Storage"_test = [] {
+TEST_CASE("Clear removes all storage", "[ECS][Entity]")
+{
     NGIN::ECS::World world;
 
     (void)world.Spawn(Transform{1});
     (void)world.Spawn(Transform{2});
-    expect(world.DebugGetChunkCount<Transform>() > 0_u);
+    CHECK(world.DebugGetChunkCount<Transform>() > 0U);
 
     world.Clear();
 
@@ -84,8 +85,7 @@ suite<"NGIN::ECS::Entity"> entitySuite = [] {
     NGIN::ECS::Query<NGIN::ECS::Read<Transform>> query {world};
     query.ForEach([&](const NGIN::ECS::RowView&) { ++count; });
 
-    expect(eq(world.AliveCount(), 0ULL));
-    expect(eq(world.DebugGetChunkCount<Transform>(), 0_u));
-    expect(eq(count, 0_u));
-  };
-};
+    CHECK(world.AliveCount() == 0ULL);
+    CHECK(world.DebugGetChunkCount<Transform>() == 0U);
+    CHECK(count == 0U);
+}

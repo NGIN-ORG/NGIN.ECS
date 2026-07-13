@@ -1,12 +1,10 @@
 /// @file SchedulerTests.cpp
 /// @brief Typed system params, stage planning, and exclusive execution.
 
-#include <boost/ut.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <NGIN/ECS/Scheduler.hpp>
 #include <NGIN/ECS/Query.hpp>
-
-using namespace boost::ut;
 
 namespace
 {
@@ -20,8 +18,8 @@ namespace
     };
 }
 
-suite<"NGIN::ECS::Scheduler"> schedSuite = [] {
-  "Typed_Params_Derive_WriteRead_Stages"_test = [] {
+TEST_CASE("Typed parameters derive write and read stages", "[ECS][Scheduler]")
+{
     NGIN::ECS::World     world;
     NGIN::ECS::Scheduler scheduler;
 
@@ -41,22 +39,24 @@ suite<"NGIN::ECS::Scheduler"> schedSuite = [] {
       NGIN::UIntSize seen = 0;
       query.ForEach([&](const NGIN::ECS::RowView& row) {
         ++seen;
-        expect(row.Read<A>().value == 6_i);
+        CHECK(row.Read<A>().value == 6);
       });
-      expect(eq(seen, 1_u));
+      CHECK(seen == 1U);
     });
 
     scheduler.Register(writer);
     scheduler.Register(reader);
     scheduler.Build();
 
-    expect(eq(scheduler.StageCount(), 2_u));
+    CHECK(scheduler.StageCount() == 2U);
     scheduler.Run(world);
-    expect(order.size() == 2_u);
-    expect(order[0] == 1_i && order[1] == 2_i);
-  };
+    REQUIRE(order.size() == 2U);
+    CHECK(order[0] == 1);
+    CHECK(order[1] == 2);
+}
 
-  "Commands_Param_Forces_Barrier_And_Flush"_test = [] {
+TEST_CASE("Commands parameters force barriers and flush", "[ECS][Scheduler]")
+{
     NGIN::ECS::World     world;
     NGIN::ECS::Scheduler scheduler;
 
@@ -70,18 +70,19 @@ suite<"NGIN::ECS::Scheduler"> schedSuite = [] {
     auto counter = NGIN::ECS::MakeSystem("Counter", [&](NGIN::ECS::Query<NGIN::ECS::Read<Tag>>& query) {
       NGIN::UIntSize count = 0;
       query.ForEach([&](const NGIN::ECS::RowView&) { ++count; });
-      expect(eq(count, 10_u));
+      CHECK(count == 10U);
     });
 
     scheduler.Register(spawner);
     scheduler.Register(counter);
     scheduler.Build();
 
-    expect(eq(scheduler.StageCount(), 2_u));
+    CHECK(scheduler.StageCount() == 2U);
     scheduler.Run(world);
-  };
+}
 
-  "Exclusive_System_Runs_In_Its_Own_Stage"_test = [] {
+TEST_CASE("Exclusive systems run in their own stage", "[ECS][Scheduler]")
+{
     NGIN::ECS::World     world;
     NGIN::ECS::Scheduler scheduler;
 
@@ -92,7 +93,7 @@ suite<"NGIN::ECS::Scheduler"> schedSuite = [] {
       order.push_back(1);
       NGIN::UIntSize count = 0;
       query.ForEach([&](const NGIN::ECS::RowView&) { ++count; });
-      expect(eq(count, 1_u));
+      CHECK(count == 1U);
     });
 
     auto exclusive = NGIN::ECS::MakeExclusiveSystem("Exclusive", [&](NGIN::ECS::ExclusiveWorld worldAccess) {
@@ -104,7 +105,7 @@ suite<"NGIN::ECS::Scheduler"> schedSuite = [] {
       order.push_back(3);
       NGIN::UIntSize count = 0;
       query.ForEach([&](const NGIN::ECS::RowView&) { ++count; });
-      expect(eq(count, 0_u));
+      CHECK(count == 0U);
     });
 
     scheduler.Register(reader);
@@ -112,9 +113,10 @@ suite<"NGIN::ECS::Scheduler"> schedSuite = [] {
     scheduler.Register(counter);
     scheduler.Build();
 
-    expect(eq(scheduler.StageCount(), 3_u));
+    CHECK(scheduler.StageCount() == 3U);
     scheduler.Run(world);
-    expect(order.size() == 3_u);
-    expect(order[0] == 1_i && order[1] == 2_i && order[2] == 3_i);
-  };
-};
+    REQUIRE(order.size() == 3U);
+    CHECK(order[0] == 1);
+    CHECK(order[1] == 2);
+    CHECK(order[2] == 3);
+}

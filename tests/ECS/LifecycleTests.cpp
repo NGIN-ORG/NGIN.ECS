@@ -1,7 +1,7 @@
 /// @file LifecycleTests.cpp
 /// @brief Non-trivial and move-only component lifetime coverage.
 
-#include <boost/ut.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <NGIN/ECS/World.hpp>
 #include <NGIN/ECS/Commands.hpp>
@@ -10,8 +10,6 @@
 #include <memory>
 #include <string>
 #include <vector>
-
-using namespace boost::ut;
 
 namespace
 {
@@ -53,27 +51,27 @@ namespace
     };
 }
 
-suite<"NGIN::ECS::Lifecycle"> lifecycleSuite = [] {
-  "String_Vector_And_MoveOnly_Survive_Migration_And_Clear"_test = [] {
-    expect(eq(MoveOnly::Alive, 0_i));
+TEST_CASE("Non-trivial components survive migration and clear", "[ECS][Lifecycle]")
+{
+    CHECK(MoveOnly::Alive == 0);
 
     {
         NGIN::ECS::World world;
         const auto entity = world.Spawn(std::string{"alpha"}, std::vector<int>{1, 2, 3}, MoveOnly{7});
 
-        expect(world.Get<std::string>(entity) == std::string{"alpha"});
-        expect(eq(world.Get<std::vector<int>>(entity).size(), std::size_t{3}));
-        expect(*world.Get<MoveOnly>(entity).Value == 7_i);
+        CHECK(world.Get<std::string>(entity) == std::string{"alpha"});
+        CHECK(world.Get<std::vector<int>>(entity).size() == std::size_t{3});
+        CHECK(*world.Get<MoveOnly>(entity).Value == 7);
 
         world.Add<Tag>(entity, Tag{});
-        expect(world.Has<Tag>(entity));
-        expect(world.Get<std::string>(entity) == std::string{"alpha"});
+        CHECK(world.Has<Tag>(entity));
+        CHECK(world.Get<std::string>(entity) == std::string{"alpha"});
 
-        expect(world.Remove<Tag>(entity));
-        expect(!world.Has<Tag>(entity));
+        CHECK(world.Remove<Tag>(entity));
+        CHECK_FALSE(world.Has<Tag>(entity));
 
         world.Set<std::string>(entity, std::string{"beta"});
-        expect(world.Get<std::string>(entity) == std::string{"beta"});
+        CHECK(world.Get<std::string>(entity) == std::string{"beta"});
 
         auto& values = world.GetMut<std::vector<int>>(entity);
         values.push_back(4);
@@ -87,15 +85,14 @@ suite<"NGIN::ECS::Lifecycle"> lifecycleSuite = [] {
         NGIN::ECS::Query<NGIN::ECS::Read<std::string>, NGIN::ECS::Read<MoveOnly>> query {world};
         query.ForEach([&](const NGIN::ECS::RowView& row) {
           ++rows;
-          expect(row.Read<std::string>().size() >= std::size_t {4});
-          expect(row.Read<MoveOnly>().Value != nullptr);
+          CHECK(row.Read<std::string>().size() >= std::size_t {4});
+          CHECK(row.Read<MoveOnly>().Value != nullptr);
         });
-        expect(eq(rows, 2_u));
+        CHECK(rows == 2U);
 
         world.Clear();
-        expect(eq(world.AliveCount(), 0ULL));
+        CHECK(world.AliveCount() == 0ULL);
     }
 
-    expect(eq(MoveOnly::Alive, 0_i));
-  };
-};
+    CHECK(MoveOnly::Alive == 0);
+}

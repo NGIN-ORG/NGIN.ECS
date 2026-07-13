@@ -1,11 +1,9 @@
 /// @file ArchetypeTests.cpp
 /// @brief Signature canonicalization and hashing tests.
 
-#include <boost/ut.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <NGIN/ECS/Archetype.hpp>
-
-using namespace boost::ut;
 
 namespace
 {
@@ -14,8 +12,8 @@ namespace
     struct Tag {};
 }
 
-suite<"NGIN::ECS::Archetype"> archSuite = [] {
-  "Signature_Canonicalization"_test = [] {
+TEST_CASE("Signature canonicalization", "[ECS][Archetype]")
+{
     NGIN::Containers::Vector<NGIN::ECS::TypeId> a;
     a.PushBack(NGIN::ECS::GetTypeId<C2>());
     a.PushBack(NGIN::ECS::GetTypeId<C1>());
@@ -28,8 +26,7 @@ suite<"NGIN::ECS::Archetype"> archSuite = [] {
 
     const auto s1 = NGIN::ECS::ArchetypeSignature::FromUnordered(std::move(a));
     const auto s2 = NGIN::ECS::ArchetypeSignature::FromUnordered(std::move(b));
-    expect(s1 == s2);
-    expect(eq(s1.Hash, s2.Hash));
-  };
-};
+    CHECK(s1 == s2);
+    CHECK(s1.Hash == s2.Hash);
+}
 
