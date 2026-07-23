@@ -3,13 +3,107 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <NGIN/ECS/Archetype.hpp>
+#include <NGIN/ECS/Detail/Archetype.hpp>
+#include <NGIN/Memory/SystemAllocator.hpp>
+
+#include <cstdint>
+#include <limits>
+#include <unordered_map>
 
 namespace
 {
     struct C1 { int x; };
     struct C2 { float y; };
     struct Tag {};
+
+    struct alignas(64) Aligned64
+    {
+        std::byte Data[64] {};
+    };
+
+    struct alignas(256) Aligned256
+    {
+        std::byte Data[256] {};
+    };
+
+    struct Large
+    {
+        std::byte Data[70 * 1024] {};
+    };
+
+    struct AllocationState
+    {
+        struct Record
+        {
+            NGIN::UIntSize Size {0};
+            NGIN::UIntSize Alignment {0};
+        };
+
+        NGIN::UIntSize Calls {0};
+        NGIN::UIntSize FailAt {(std::numeric_limits<NGIN::UIntSize>::max)()};
+        bool MetadataMismatch {false};
+        std::unordered_map<void*, Record> Live;
+
+        static void* Allocate(
+            void* context,
+            NGIN::UIntSize size,
+            NGIN::UIntSize alignment) noexcept
+        {
+            auto& state = *static_cast<AllocationState*>(context);
+            const auto call = state.Calls++;
+            if (call == state.FailAt)
+            {
+                return nullptr;
+            }
+
+            NGIN::Memory::SystemAllocator allocator;
+            void* pointer = allocator.Allocate(size, alignment);
+            if (pointer)
+            {
+                state.Live.emplace(pointer, Record {size, alignment});
+            }
+            return pointer;
+        }
+
+        static void Deallocate(
+            void* context,
+            void* pointer,
+            NGIN::UIntSize size,
+            NGIN::UIntSize alignment) noexcept
+        {
+            auto& state = *static_cast<AllocationState*>(context);
+            const auto found = state.Live.find(pointer);
+            if (found == state.Live.end() ||
+                found->second.Size != size ||
+                found->second.Alignment != alignment)
+            {
+                state.MetadataMismatch = true;
+                return;
+            }
+
+            state.Live.erase(found);
+            NGIN::Memory::SystemAllocator allocator;
+            allocator.Deallocate(pointer, size, alignment);
+        }
+
+        [[nodiscard]] NGIN::ECS::detail::ChunkMemoryResource Resource() noexcept
+        {
+            return {
+                .Context = this,
+                .Allocate = &Allocate,
+                .Deallocate = &Deallocate,
+            };
+        }
+    };
+
+    NGIN::Containers::Vector<NGIN::ECS::ComponentInfo> TestComponents()
+    {
+        NGIN::Containers::Vector<NGIN::ECS::ComponentInfo> components;
+        components.EmplaceBack(NGIN::ECS::DescribeComponent<Aligned64>());
+        components.EmplaceBack(NGIN::ECS::DescribeComponent<Aligned256>());
+        components.EmplaceBack(NGIN::ECS::DescribeComponent<Tag>());
+        return components;
+    }
 }
 
 TEST_CASE("Signature canonicalization", "[ECS][Archetype]")
@@ -28,5 +122,71 @@ TEST_CASE("Signature canonicalization", "[ECS][Archetype]")
     const auto s2 = NGIN::ECS::ArchetypeSignature::FromUnordered(std::move(b));
     CHECK(s1 == s2);
     CHECK(s1.Hash == s2.Hash);
+}
+
+TEST_CASE("Chunk construction releases every partial allocation", "[ECS][Archetype][Failure]")
+{
+    constexpr NGIN::UIntSize allocationCount = 8;
+    for (NGIN::UIntSize failAt = 0; failAt < allocationCount; ++failAt)
+    {
+        AllocationState state;
+        state.FailAt = failAt;
+        const auto components = TestComponents();
+
+        CHECK_THROWS_AS(
+            NGIN::ECS::Chunk(components, 4, state.Resource()),
+            std::bad_alloc);
+        CHECK(state.Live.empty());
+        CHECK_FALSE(state.MetadataMismatch);
+    }
+}
+
+TEST_CASE("Chunk storage honors alignment and deallocation metadata", "[ECS][Archetype]")
+{
+    AllocationState state;
+    {
+        const auto components = TestComponents();
+        NGIN::ECS::Chunk chunk(components, 4, state.Resource());
+
+        CHECK(reinterpret_cast<std::uintptr_t>(chunk.ComponentPtr(0, 0)) %
+                  alignof(Aligned64) ==
+              0);
+        CHECK(reinterpret_cast<std::uintptr_t>(chunk.ComponentPtr(1, 0)) %
+                  alignof(Aligned256) ==
+              0);
+        CHECK(chunk.ComponentPtr(2, 0) == nullptr);
+
+        for (NGIN::UIntSize column = 0; column < components.Size(); ++column)
+        {
+            CHECK(reinterpret_cast<std::uintptr_t>(chunk.AddedTickData(column)) %
+                      alignof(NGIN::UInt64) ==
+                  0);
+            CHECK(reinterpret_cast<std::uintptr_t>(chunk.ChangedTickData(column)) %
+                      alignof(NGIN::UInt64) ==
+                  0);
+        }
+    }
+
+    CHECK(state.Live.empty());
+    CHECK_FALSE(state.MetadataMismatch);
+}
+
+TEST_CASE("Chunk sizing handles oversized rows and invalid capacities", "[ECS][Archetype]")
+{
+    NGIN::Containers::Vector<NGIN::ECS::TypeId> types;
+    types.EmplaceBack(NGIN::ECS::GetTypeId<Large>());
+    NGIN::Containers::Vector<NGIN::ECS::ComponentInfo> components;
+    components.EmplaceBack(NGIN::ECS::DescribeComponent<Large>());
+
+    NGIN::ECS::Archetype archetype(
+        NGIN::ECS::ArchetypeSignature::FromUnordered(std::move(types)),
+        components);
+    CHECK(archetype.ComputeCapacityForChunkBytes(NGIN::ECS::kDefaultChunkBytes) == 1);
+    CHECK_THROWS_AS(NGIN::ECS::Chunk(components, 0), std::invalid_argument);
+    CHECK_THROWS_AS(
+        NGIN::ECS::Chunk(
+            components,
+            (std::numeric_limits<NGIN::UIntSize>::max)()),
+        std::bad_array_new_length);
 }
 

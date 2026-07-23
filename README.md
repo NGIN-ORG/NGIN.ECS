@@ -1,214 +1,106 @@
 # NGIN.ECS
 
-`NGIN.ECS` is a C++23 library for organizing game, simulation, and tool logic with an entity-component-system model.
+`NGIN.ECS` 0.2.0 is a compact, type-safe C++23 entity-component-system
+library. It provides generational entity handles, archetype/SoA storage,
+typed queries, deferred structural commands, row-level change detection, and
+a deterministic serial scheduler.
 
-If that phrase is new to you, the short version is:
+The only runtime dependency is `NGIN::Base`. The supported 0.2.x artifact is a
+static library; no stable binary ABI is promised before 1.0.
 
-- an **entity** is just an ID
-- a **component** is a piece of data, like position, velocity, health, or a tag
-- a **system** is code that runs over many matching entities and updates their data
+## Requirements
 
-Instead of building behavior around large object hierarchies, you keep the data simple and run logic over groups of
-that data.
+- CMake 3.20 or newer
+- a C++23 compiler
+- `NGINBase` 0.1.x
 
-## Why You Might Want This
+Release CI covers MSVC on Windows, GCC and Clang on Linux, and AppleClang on
+macOS. Compiler extensions are disabled.
 
-This style is useful when your program has a lot of things that share common kinds of state:
+## CMake
 
-- players and enemies in a game
-- particles and projectiles
-- simulation agents
-- runtime objects in an editor or preview tool
+Installed packages expose `NGIN::ECS`:
 
-It helps when you want:
+```cmake
+find_package(NGINECS 0.2 CONFIG REQUIRED)
+target_link_libraries(MyGame PRIVATE NGIN::ECS)
+```
 
-- data laid out predictably
-- one piece of logic to process many objects at once
-- clean separation between data and behavior
-- explicit control over updates and structural changes
+For source-tree integration:
 
-## What NGIN.ECS Tries To Be
+```cmake
+set(NGIN_ECS_BUILD_TESTS OFF)
+set(NGIN_ECS_BUILD_EXAMPLES OFF)
+add_subdirectory(path/to/NGIN.ECS)
+target_link_libraries(MyGame PRIVATE NGIN::ECS)
+```
 
-`NGIN.ECS` is not trying to hide the ECS model behind a lot of framework code.
+See [Installation](docs/Installation.md) for install and NGIN package examples.
 
-It is designed to be:
-
-- explicit
-- data-oriented
-- friendly to normal C++ component types
-- clear about when things change
-
-In practice, that means:
-
-- entities are lightweight handles
-- component access is direct
-- despawn and clear happen immediately
-- systems describe their data needs through typed parameters
-- change tracking is row-based instead of broad chunk-level guessing
-
-## Smallest Useful Example
+## First Program
 
 ```cpp
-#include <NGIN/ECS/World.hpp>
-#include <NGIN/ECS/Query.hpp>
+#include <NGIN/ECS/ECS.hpp>
 
-struct Transform { float x, y, z; };
-struct Velocity  { float vx, vy, vz; };
+struct Position { float X; };
+struct Velocity { float X; };
 
 int main()
 {
     NGIN::ECS::World world;
+    const auto entity = world.Spawn(Position {0.0f}, Velocity {2.0f});
 
-    (void)world.Spawn(
-        Transform{0.0f, 0.0f, 0.0f},
-        Velocity{1.0f, 0.0f, 0.0f}
-    );
+    NGIN::ECS::Scheduler scheduler;
+    (void)scheduler.AddSystem(
+        "Move",
+        [](NGIN::ECS::Query<
+            NGIN::ECS::Write<Position>,
+            NGIN::ECS::Read<Velocity>>& query) {
+            query.ForEach([](auto row) {
+                row.template Get<Position>().X +=
+                    row.template Get<Velocity>().X;
+            });
+        });
 
-    NGIN::ECS::Query<
-        NGIN::ECS::Write<Transform>,
-        NGIN::ECS::Read<Velocity>
-    > query {world};
-
-    query.ForEach([&](const NGIN::ECS::RowView& row) {
-        auto&       transform = row.Write<Transform>();
-        const auto& velocity  = row.Read<Velocity>();
-
-        transform.x += velocity.vx;
-        transform.y += velocity.vy;
-        transform.z += velocity.vz;
-
-        row.MarkChanged<Transform>();
-    });
+    scheduler.Run(world);
+    return world.Get<Position>(entity).X == 2.0f ? 0 : 1;
 }
 ```
 
-What this means in plain language:
+Mutable query and world access marks the component changed automatically.
+Structural changes during iteration are recorded through `Commands`.
 
-1. create a world
-2. spawn one entity with a `Transform` and a `Velocity`
-3. ask for every row that has both components
-4. update the position from the velocity
+## Core Rules
 
-## What Makes This Library Practical
+- An `EntityId` is valid only in the `World` that created it.
+- Query terms determine which component data a callback can access.
+- Rows, chunk views, pointers, and references are callback-scoped and
+  non-owning.
+- Immediate structural mutation is rejected while a query is active.
+- `Commands::Flush` applies a completed prefix if an operation fails, then
+  empties and invalidates the buffer.
+- The scheduler is serial and deterministic. Stages describe conflicts and
+  barriers; they do not imply parallel execution in 0.2.x.
+- A `World`, its queries, and its command application are single-threaded.
 
-### You work with normal C++ component types
+## Documentation
 
-Components do not have to be tiny POD-only structs.
+- [Ten-minute quick start](docs/QuickStart.md)
+- [Entities and world lifecycle](docs/Entities.md)
+- [Queries](docs/Queries.md)
+- [Deferred commands](docs/Commands.md)
+- [Systems and scheduling](docs/Systems.md)
+- [Change detection](docs/ChangeDetection.md)
+- [Component requirements](docs/ComponentRequirements.md)
+- [Errors, invalidation, and threading](docs/ErrorsAndThreading.md)
+- [Storage model](docs/Storage.md)
+- [API summary](docs/API.md)
+- [Prototype migration](docs/Migration.md)
 
-`NGIN.ECS` supports normal C++ lifecycle behavior for things like:
+## Compatibility
 
-- `std::string`
-- `std::vector<T>`
-- move-only wrappers
-
-### Direct world operations are simple
-
-Typical operations look like this:
-
-```cpp
-auto entity = world.Spawn(Transform{0, 0, 0});
-
-world.Add<Velocity>(entity, Velocity{1, 0, 0});
-world.Set<Transform>(entity, Transform{5, 0, 0});
-
-const auto& transform = world.Get<Transform>(entity);
-
-world.Despawn(entity);
-```
-
-### Systems describe what they need
-
-Instead of passing every system a raw `World&` and hoping it behaves, systems are normally written with typed params:
-
-```cpp
-auto moveSystem = NGIN::ECS::MakeSystem("Move", [](
-    NGIN::ECS::Query<
-        NGIN::ECS::Write<Transform>,
-        NGIN::ECS::Read<Velocity>
-    >& query
-) {
-    query.ForEach([&](const NGIN::ECS::RowView& row) {
-        auto&       transform = row.Write<Transform>();
-        const auto& velocity  = row.Read<Velocity>();
-        transform.x += velocity.vx;
-        row.MarkChanged<Transform>();
-    });
-});
-```
-
-That gives the scheduler real information about what the system reads and writes.
-
-### Deferred structural changes are available when you need them
-
-If a system needs to queue changes to apply after the current stage, it can use `Commands`:
-
-```cpp
-auto spawnSystem = NGIN::ECS::MakeSystem("Spawn", [](
-    NGIN::ECS::Commands& commands
-) {
-    commands.Spawn(Transform{0, 0, 0});
-});
-```
-
-## If You Are New To ECS
-
-The easiest way to think about it is:
-
-- the **world** owns all ECS data
-- each **entity** is one thing in that world
-- each **component** is one kind of state
-- each **query** says which kinds of state you want
-- each **system** runs logic over matching rows
-
-You do not need to understand every storage detail to get started. You can begin with:
-
-- `World`
-- `Spawn`
-- `Query`
-- `RowView`
-- `Scheduler`
-
-Then learn the deeper parts as needed.
-
-## Start Here
-
-If you want the guided docs path, use this order:
-
-1. [Documentation Index](docs/README.md)
-2. [Quick Start](docs/QuickStart.md)
-3. [Entities And World](docs/Entities.md)
-4. [Queries](docs/Queries.md)
-5. [Systems And Scheduler](docs/Systems.md)
-6. [Commands](docs/Commands.md)
-7. [Change Detection](docs/ChangeDetection.md)
-
-## Examples
-
-- `examples/QuickStart/`
-- `examples/ChangeDetection/`
-
-## Build
-
-```bash
-cmake -S . -B build \
-  -DNGIN_ECS_BUILD_TESTS=ON \
-  -DNGIN_ECS_BUILD_EXAMPLES=ON
-
-cmake --build build -j
-ctest --test-dir build --output-on-failure
-```
-
-Optional benchmark build:
-
-```bash
-cmake -S . -B build \
-  -DNGIN_ECS_BUILD_BENCHMARKS=ON
-
-cmake --build build --target ECSBenchmarks -j
-```
-
-## Read Next
-
-- [docs/README.md](docs/README.md)
-- [docs/QuickStart.md](docs/QuickStart.md)
-- [docs/API.md](docs/API.md)
+The documented 0.2.x source API follows semantic versioning. Patch releases do
+not intentionally break documented usage. Detail headers under
+`NGIN/ECS/Detail` are installed for template implementation needs but are not
+compatibility surfaces. Source-breaking changes may occur in 0.3.0 with
+migration notes.

@@ -26,32 +26,28 @@ int main()
     }
 
     Query<Write<Transform>, Read<Velocity>> moveQuery {world};
-    moveQuery.ForEach([&](const RowView& row) {
-      auto&       transform = row.Write<Transform>();
-      const auto& velocity  = row.Read<Velocity>();
+    moveQuery.ForEach([&](auto row) {
+      auto&       transform = row.template Get<Transform>();
+      const auto& velocity  = row.template Get<Velocity>();
       transform.x += velocity.vx;
       transform.y += velocity.vy;
       transform.z += velocity.vz;
-      row.MarkChanged<Transform>();
     });
 
     Scheduler scheduler;
-    auto spawner = MakeSystem("Spawner", [](Commands& commands) {
+    (void)scheduler.AddSystem("Spawner", [](Commands& commands) {
       for (int i = 0; i < 10; ++i)
       {
-          commands.Spawn(PlayerTag{});
+          (void)commands.Spawn(PlayerTag{});
       }
     });
 
-    auto counter = MakeSystem("Counter", [](Query<Read<PlayerTag>>& query) {
+    (void)scheduler.AddSystem("Counter", [](Query<Read<PlayerTag>>& query) {
       NGIN::UIntSize total = 0;
-      query.ForEach([&](const RowView&) { ++total; });
+      query.ForEach([&](auto) { ++total; });
       std::cout << "PlayerTag count: " << static_cast<std::size_t>(total) << "\n";
     });
 
-    scheduler.Register(spawner);
-    scheduler.Register(counter);
-    scheduler.Build();
     scheduler.Run(world);
 
     return 0;

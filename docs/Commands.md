@@ -1,104 +1,58 @@
-# Commands
+# Deferred Commands
 
-`Commands` is the deferred structural-change API.
+`Commands` records structural work without mutating active query storage.
+Buffers are non-copyable and non-movable.
 
-Use it when you want to queue changes during system execution and apply them at a safe stage boundary instead of
-mutating storage immediately.
-
-## What It Supports
-
-- `Spawn(...)`
-- `Despawn(entity)`
-- `Add<T>(entity, value)`
-- `Remove<T>(entity)`
-- `Set<T>(entity, value)`
-- `ClearWorld()`
-- `Flush(world)`
-- `Clear()`
-- `Size()`
-
-## Why Use Commands
-
-Direct `World` changes are immediate, which is useful outside system execution.
-
-Inside scheduled systems, deferred commands give you:
-
-- a clean place to queue structural changes
-- deterministic application order
-- a stage barrier before later systems observe the result
-
-## Example
-
-```cpp
-auto spawnEnemies = NGIN::ECS::MakeSystem("SpawnEnemies", [](NGIN::ECS::Commands& commands) {
-    commands.Spawn(Transform{0, 0, 0}, EnemyTag{});
-    commands.Spawn(Transform{10, 0, 0}, EnemyTag{});
-});
-```
-
-When the stage ends, the scheduler calls `commands.Flush(world)`.
-
-## Order Guarantees
-
-Commands are applied in submission order.
-
-Example:
-
-```cpp
-commands.Add<Velocity>(e, Velocity{1, 0, 0});
-commands.Set<Transform>(e, Transform{2, 0, 0});
-commands.Remove<Velocity>(e);
-```
-
-The final entity state reflects that exact order.
-
-## Manual Usage
-
-You can also use `Commands` directly without the scheduler:
+## Recording
 
 ```cpp
 NGIN::ECS::Commands commands;
-commands.Spawn(Transform{0, 0, 0});
-commands.Flush(world);
+
+commands.Despawn(entity);
+commands.Add<Health>(entity, Health {100});
+commands.Set<Position>(entity, Position {2.0f, 3.0f});
+commands.Remove<Velocity>(entity);
 ```
 
-## `ClearWorld()`
+Operations apply in recording order.
 
-This queues a full world clear.
-
-Example:
+## Deferred Spawn
 
 ```cpp
-commands.ClearWorld();
-commands.Spawn(Tag{});
+const NGIN::ECS::DeferredEntity pending =
+    commands.Spawn(Position {}, Velocity {});
+
+commands.Add<Health>(pending, Health {100});
+commands.Set<Position>(pending, Position {4.0f, 5.0f});
 commands.Flush(world);
 ```
 
-After flush:
+The token belongs to that buffer and generation. It cannot be converted to
+`EntityId`, used with another buffer, or retained after clear/flush. A command
+cannot target a deferred entity before its spawn operation has completed.
 
-- the old world contents are gone
-- later queued commands in the same buffer still run
+## Flush
 
-## Payload Behavior
+```cpp
+commands.Flush(world);
+```
 
-The command buffer stores typed operations in packed internal storage rather than wrapping each command in
-`std::function`.
+Flush applies operations in order and destroys each payload exactly once.
+Payload allocation preserves arbitrary supported alignment and never
+byte-relocates a live operation. Move-only component values are supported.
 
-This matters because it supports:
+If operation `N` throws:
 
-- lower overhead than one heap-backed callable per op
-- move-only payloads
-- better control over construction and destruction
+1. operations before `N` remain applied;
+2. the failing and remaining payloads are destroyed;
+3. the record list is emptied;
+4. all deferred tokens are invalidated;
+5. the exception propagates.
 
-## Practical Guidance
+This is the completed-prefix guarantee. The buffer is reusable after failure.
+Calling `Flush` recursively or recording from operation application is rejected
+with `std::logic_error`.
 
-Use direct `World` operations when:
-
-- you are outside a scheduler run
-- the operation is immediate and local
-
-Use `Commands` when:
-
-- you are in a system
-- the operation changes structure
-- you want a clear stage boundary before later readers see the result
+`Clear()` discards an unflushed buffer and invalidates its tokens without
+touching a world. Whole-world clear is intentionally not a deferred command;
+call `World::Clear` outside iteration or from an exclusive system.

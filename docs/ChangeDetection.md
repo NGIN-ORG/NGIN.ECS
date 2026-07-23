@@ -1,115 +1,53 @@
 # Change Detection
 
-`NGIN.ECS` tracks add and change events per row and per component column.
+Change tracking is row- and component-granular. Each archetype component column
+has parallel added and changed tick columns.
 
-The library does not use chunk-wide dirty flags. Queries can distinguish mixed old and new rows in the same chunk.
+## Tick Rules
 
-## The Tick Model
+- Spawn marks each initial component added at `CurrentTick()`.
+- Add marks the new component added at `CurrentTick()`.
+- `GetMutable`, `TryGetMutable`, query write access, and `Set` mark changed.
+- Existing component ticks survive migration and swap removal.
+- `AdvanceTick()` sets `PreviousTick()` and increments `CurrentTick()`.
+- Tick comparisons are unsigned-rollover safe for baselines within half the
+  tick range.
 
-The world stores:
-
-- `CurrentEpoch()`
-- `PreviousEpoch()`
-
-You advance time with:
-
-```cpp
-world.NextEpoch();
-```
-
-The scheduler also advances the world tick automatically at the start of `Scheduler::Run(world)`.
-
-## `Added<T>`
-
-`Added<T>` matches rows where component `T` was added after the query baseline.
-
-This happens when:
-
-- an entity is spawned with `T`
-- `world.Add<T>(entity, value)` migrates an entity into an archetype that now includes `T`
-
-Example:
+Normal writes require no manual notification:
 
 ```cpp
-NGIN::ECS::Query<NGIN::ECS::Added<PlayerTag>> addedPlayers {world};
+world.AdvanceTick();
+world.GetMutable<Position>(entity).X += 1.0f;
+
+NGIN::ECS::Query<
+    NGIN::ECS::Read<Position>,
+    NGIN::ECS::Changed<Position>> changed {world};
 ```
 
-## `Changed<T>`
+Mutable acquisition may produce a false-positive changed result even if the
+caller does not modify the value. This is deliberate; silent false negatives
+are avoided.
 
-`Changed<T>` matches rows where component `T` was marked changed after the query baseline.
-
-This happens when:
-
-- `world.Set<T>(entity, value)` runs
-- `world.MarkChanged<T>(entity)` runs
-- `row.MarkChanged<T>()` or `chunk.MarkChanged<T>(i)` runs during query iteration
-
-## Important Rule: Mutable Access Is Not Automatically Dirty
-
-This is deliberate.
-
-Example:
+## Added And Changed Filters
 
 ```cpp
-query.ForEach([&](const NGIN::ECS::RowView& row) {
-    auto& transform = row.Write<Transform>();
-    transform.x += 1.0f;
-    row.MarkChanged<Transform>();
-});
+NGIN::ECS::Query<
+    NGIN::ECS::Read<Health>,
+    NGIN::ECS::Added<Health>> newHealth {world};
+
+NGIN::ECS::Query<
+    NGIN::ECS::Write<Position>,
+    NGIN::ECS::Changed<Velocity>,
+    NGIN::ECS::Read<Velocity>> react {world, sinceTick};
 ```
 
-If you mutate through `Write<T>()` and do not mark the row changed, `Changed<T>` queries will not see that write.
+All listed change filters must pass. Filters grant no data access on their own.
+Direct queries default to `PreviousTick`; an explicit constructor tick
+overrides it.
 
-## Query Baselines
+Each scheduler system receives its own last-successful tick as the query
+baseline. A failed system does not advance that baseline, so its next
+successful attempt can still observe work since its previous success.
 
-### Direct queries
-
-Direct `Query<...> query {world};` uses `world.PreviousEpoch()` as its baseline.
-
-### Explicit baseline
-
-You can override the baseline:
-
-```cpp
-NGIN::ECS::Query<NGIN::ECS::Changed<Transform>> sinceStart {world, 0};
-```
-
-### Scheduled systems
-
-The scheduler passes each system its own `sinceTick`, based on that system’s previous run.
-
-This means a scheduled query param naturally answers:
-
-> “What changed since the last time this system ran?”
-
-## Typical Patterns
-
-### Detect newly spawned rows this frame
-
-```cpp
-NGIN::ECS::Query<NGIN::ECS::Added<Tag>> added {world};
-```
-
-### Detect rows changed by a system
-
-```cpp
-auto moveSystem = NGIN::ECS::MakeSystem("Move", [](
-    NGIN::ECS::Query<NGIN::ECS::Write<Transform>, NGIN::ECS::Read<Velocity>>& query
-) {
-    query.ForEach([&](const NGIN::ECS::RowView& row) {
-        auto&       transform = row.Write<Transform>();
-        const auto& velocity  = row.Read<Velocity>();
-        transform.x += velocity.vx;
-        row.MarkChanged<Transform>();
-    });
-});
-```
-
-### Check the next frame
-
-```cpp
-world.NextEpoch();
-NGIN::ECS::Query<NGIN::ECS::Changed<Transform>> changed {world};
-```
-
-If nothing marked `Transform` changed in the new epoch, the query is empty.
+`MarkChanged<T>(entity)` remains available when interior state changes through
+an external owner without acquiring normal mutable ECS access.

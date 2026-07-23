@@ -15,16 +15,7 @@ namespace
 TEST_CASE("Typed spawn allocates chunks", "[ECS][WorldSpawn]")
 {
     NGIN::ECS::World world;
-    // Create archetype by spawning one entity
-    {
-        Transform t{0.0f, 0.0f, 0.0f};
-        Velocity v{1.0f, 0.0f, 0.0f};
-        (void)world.Spawn(t, v, PlayerTag{});
-    }
-    const auto perChunk = world.DebugGetChunkRowCapacity<Transform, Velocity, PlayerTag>();
-    REQUIRE(perChunk > 0U);
-
-    const auto N = perChunk * 2 + 3; // force at least 3 chunks eventually
+    constexpr std::size_t N = 12000;
     for (std::size_t i = 0; i < N; ++i)
     {
         Transform t{float(i), 0.0f, 0.0f};
@@ -33,7 +24,6 @@ TEST_CASE("Typed spawn allocates chunks", "[ECS][WorldSpawn]")
         CHECK(world.IsAlive(e));
     }
 
-    const auto chunks = world.DebugGetChunkCount<Transform, Velocity, PlayerTag>();
-    INFO("Expected at least 2 chunks");
-    CHECK(chunks >= 2U);
+    CHECK(world.Stats().Chunks >= 2U);
+    CHECK(world.AliveCount() == N);
 }

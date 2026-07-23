@@ -47,6 +47,64 @@ if(Catch2_DIR)
 endif()
 include(Catch)
 
+function(ngin_ecs_expect_compile_failure case_name source_file expected_pattern)
+  set(_compile_directory
+      "${CMAKE_CURRENT_BINARY_DIR}/compile-fail/${case_name}")
+  try_compile(
+    _compiled
+    "${_compile_directory}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/compile-fail/${source_file}"
+    CMAKE_FLAGS
+      "-DCMAKE_CXX_STANDARD=23"
+      "-DCMAKE_CXX_STANDARD_REQUIRED=ON"
+      "-DCMAKE_CXX_EXTENSIONS=OFF"
+      "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"
+      "-DINCLUDE_DIRECTORIES=${_ecs_root_dir}/include;${_ecs_root_dir}/../NGIN.Base/include"
+    OUTPUT_VARIABLE _compile_output
+  )
+  if(_compiled)
+    message(FATAL_ERROR
+      "ECS compile-fail contract '${case_name}' unexpectedly compiled:\n"
+      "${_compile_output}")
+  endif()
+  if(_compile_output MATCHES
+     "No such file or directory|file not found|cannot open include file")
+    message(FATAL_ERROR
+      "ECS compile-fail contract '${case_name}' failed before reaching its "
+      "intended diagnostic:\n${_compile_output}")
+  endif()
+  if(NOT _compile_output MATCHES "${expected_pattern}")
+    message(FATAL_ERROR
+      "ECS compile-fail contract '${case_name}' did not emit the expected "
+      "diagnostic '${expected_pattern}':\n${_compile_output}")
+  endif()
+endfunction()
+
+ngin_ecs_expect_compile_failure(
+  DuplicateSpawn
+  DuplicateSpawn.cpp
+  "cannot contain duplicate component types")
+ngin_ecs_expect_compile_failure(
+  InvalidComponent
+  InvalidComponent.cpp
+  "must be bitwise relocatable")
+ngin_ecs_expect_compile_failure(
+  ThrowingDestructor
+  ThrowingDestructor.cpp
+  "component destructors must be noexcept")
+ngin_ecs_expect_compile_failure(
+  QueryConflict
+  QueryConflict.cpp
+  "duplicate or contradictory terms")
+ngin_ecs_expect_compile_failure(
+  UndeclaredQueryAccess
+  UndeclaredQueryAccess.cpp
+  "constraint|Constraint|no matching")
+ngin_ecs_expect_compile_failure(
+  ReadOnlyWrite
+  ReadOnlyWrite.cpp
+  "read-only|const|assign")
+
 add_library(ngin_ecs_test_config INTERFACE)
 target_link_libraries(ngin_ecs_test_config INTERFACE NGIN::ECS)
 target_compile_features(ngin_ecs_test_config INTERFACE cxx_std_23)
@@ -59,6 +117,7 @@ set(ECS_TEST_SOURCES
   ECS/EntityTests.cpp
   ECS/LifecycleTests.cpp
   ECS/QueryBasicTests.cpp
+  ECS/RandomizedWorldTests.cpp
   ECS/SchedulerTests.cpp
   ECS/TypeRegistryTests.cpp
   ECS/WorldSpawnSoATests.cpp
@@ -75,3 +134,38 @@ foreach(test_src IN LISTS ECS_TEST_SOURCES)
     TEST_PREFIX "ECS.${test_name}."
     WORKING_DIRECTORY $<TARGET_FILE_DIR:${exe_name}>)
 endforeach()
+
+add_executable(ECS_FocusedHeadersConsumer consumer/focused_headers.cpp)
+target_link_libraries(ECS_FocusedHeadersConsumer PRIVATE NGIN::ECS)
+target_compile_features(ECS_FocusedHeadersConsumer PRIVATE cxx_std_23)
+ngin_ecs_enable_warnings(ECS_FocusedHeadersConsumer)
+set_target_properties(ECS_FocusedHeadersConsumer PROPERTIES
+  CXX_EXTENSIONS OFF
+  FOLDER "Tests"
+)
+add_test(NAME ECS.Package.FocusedHeaders COMMAND ECS_FocusedHeadersConsumer)
+
+add_test(
+  NAME ECS.Package.InstalledConsumer
+  COMMAND
+    ${CMAKE_COMMAND}
+    "-DECS_BUILD_DIR=${CMAKE_BINARY_DIR}"
+    "-DECS_SOURCE_DIR=${_ecs_root_dir}"
+    "-DECS_TEST_ROOT=${CMAKE_BINARY_DIR}/installed-consumer-test"
+    "-DECS_GENERATOR=${CMAKE_GENERATOR}"
+    "-DECS_BUILD_CONFIG=$<CONFIG>"
+    "-DECS_BASE_PACKAGE_DIR=${NGINBase_DIR}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/VerifyInstalledPackage.cmake"
+)
+
+add_test(
+  NAME ECS.Package.AddSubdirectoryConsumer
+  COMMAND
+    ${CMAKE_COMMAND}
+    "-DECS_SOURCE_DIR=${_ecs_root_dir}"
+    "-DECS_TEST_ROOT=${CMAKE_BINARY_DIR}/add-subdirectory-consumer-test"
+    "-DECS_GENERATOR=${CMAKE_GENERATOR}"
+    "-DECS_BUILD_CONFIG=$<CONFIG>"
+    "-DECS_BASE_PACKAGE_DIR=${NGINBase_DIR}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/VerifyAddSubdirectory.cmake"
+)

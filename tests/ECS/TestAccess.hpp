@@ -1,0 +1,30 @@
+#pragma once
+
+#include <NGIN/ECS/Entity.hpp>
+#include <NGIN/ECS/World.hpp>
+
+namespace NGIN::ECS::detail
+{
+    struct EntityAllocatorTestAccess
+    {
+        static void ForceGeneration(
+            EntityAllocator& allocator,
+            NGIN::UInt32 index,
+            NGIN::UInt32 generation)
+        {
+            allocator.m_generations[index] = generation;
+        }
+    };
+
+    struct WorldTestAccess
+    {
+        static void SetTicks(
+            World& world,
+            NGIN::UInt64 current,
+            NGIN::UInt64 previous) noexcept
+        {
+            world.m_currentTick = current;
+            world.m_previousTick = previous;
+        }
+    };
+}

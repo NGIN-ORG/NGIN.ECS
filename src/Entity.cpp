@@ -4,21 +4,43 @@ namespace NGIN::ECS
 {
     EntityId EntityAllocator::Create()
     {
-        // Recycle if possible
         if (m_freeList.Size() > 0)
         {
             const auto freeIdx = m_freeList[m_freeList.Size() - 1];
             m_freeList.PopBack();
-            const auto gen = m_generations[freeIdx];
+            m_states[freeIdx] = SlotState::Alive;
             ++m_aliveCount;
-            return MakeEntityId(freeIdx, gen);
+            return detail::MakeEntityId(freeIdx, m_generations[freeIdx]);
         }
-        // New index
+
         const NGIN::UInt64 index = m_generations.Size();
-        // Start generation at 1 to avoid colliding with NullEntityId (0)
-        m_generations.PushBack(static_cast<NGIN::UInt16>(1));
+        if (index > detail::kEntityIndexMask)
+        {
+            return NullEntityId;
+        }
+
+        const auto requiredSize = index + 1;
+        auto       targetCapacity = m_generations.Capacity();
+        if (targetCapacity < requiredSize)
+        {
+            targetCapacity = targetCapacity == 0
+                ? 1
+                : targetCapacity + (targetCapacity >> 1) + 1;
+        }
+        if (targetCapacity < m_states.Capacity())
+            targetCapacity = m_states.Capacity();
+        if (targetCapacity < m_freeList.Capacity())
+            targetCapacity = m_freeList.Capacity();
+        if (targetCapacity < requiredSize)
+            targetCapacity = requiredSize;
+
+        m_generations.Reserve(targetCapacity);
+        m_states.Reserve(targetCapacity);
+        m_freeList.Reserve(targetCapacity);
+        m_generations.PushBack(1);
+        m_states.PushBack(SlotState::Alive);
         ++m_aliveCount;
-        return MakeEntityId(index, 1);
+        return detail::MakeEntityId(index, 1);
     }
 
     void EntityAllocator::Destroy(EntityId id)
@@ -27,14 +49,21 @@ namespace NGIN::ECS
             return;
         const auto index = GetEntityIndex(id);
         if (index >= m_generations.Size())
-            return; // out of range -> ignore
+            return;
         const auto currentGen = m_generations[index];
-        if (currentGen != GetEntityGeneration(id))
-            return; // stale id -> ignore
+        if (m_states[index] != SlotState::Alive || currentGen != GetEntityGeneration(id))
+            return;
 
-        // Bump generation (wrap permitted)
-        m_generations[index] = static_cast<NGIN::UInt16>(currentGen + 1);
-        m_freeList.PushBack(index);
+        if (currentGen == (std::numeric_limits<NGIN::UInt32>::max)())
+        {
+            m_states[index] = SlotState::Retired;
+        }
+        else
+        {
+            m_generations[index] = currentGen + 1;
+            m_states[index] = SlotState::Free;
+            m_freeList.PushBack(index);
+        }
         if (m_aliveCount > 0)
             --m_aliveCount;
     }
@@ -46,22 +75,34 @@ namespace NGIN::ECS
         const auto index = GetEntityIndex(id);
         if (index >= m_generations.Size())
             return false;
-        return m_generations[index] == GetEntityGeneration(id);
+        return m_states[index] == SlotState::Alive &&
+               m_generations[index] == GetEntityGeneration(id);
     }
 
-    void EntityAllocator::Clear() noexcept
+    void EntityAllocator::Clear()
     {
+        m_freeList.Reserve(m_generations.Size());
         m_freeList.Clear();
         for (NGIN::UInt64 index = m_generations.Size(); index > 0; --index)
         {
             const auto slotIndex = index - 1;
-            m_generations[slotIndex] = static_cast<NGIN::UInt16>(m_generations[slotIndex] + 1);
-            m_freeList.PushBack(slotIndex);
+            if (m_states[slotIndex] == SlotState::Retired)
+            {
+                continue;
+            }
+            if (m_generations[slotIndex] == (std::numeric_limits<NGIN::UInt32>::max)())
+            {
+                m_states[slotIndex] = SlotState::Retired;
+                continue;
+            }
+            ++m_generations[slotIndex];
+            m_states[slotIndex] = SlotState::Free;
+            m_freeList.PushBack(static_cast<NGIN::UInt32>(slotIndex));
         }
         m_aliveCount = 0;
     }
 
-    NGIN::UInt16 EntityAllocator::GenerationAtIndex(NGIN::UInt64 index) const noexcept
+    NGIN::UInt32 EntityAllocator::GenerationAtIndex(NGIN::UInt64 index) const noexcept
     {
         if (index >= m_generations.Size())
             return 0;

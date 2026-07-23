@@ -4,32 +4,84 @@
 #include <NGIN/Primitives.hpp>
 #include <NGIN/Containers/Vector.hpp>
 
+#include <compare>
+#include <cstddef>
+#include <functional>
+#include <limits>
+
 namespace NGIN::ECS
 {
-    using EntityId = NGIN::UInt64;
+    struct EntityId;
 
-    // Layout: [gen:16][index:48]
-    inline constexpr NGIN::UInt64 kEntityIndexBits      = 48ULL;
-    inline constexpr NGIN::UInt64 kEntityGenerationBits = 16ULL;
-    inline constexpr NGIN::UInt64 kEntityIndexMask      = (NGIN::UInt64(1) << kEntityIndexBits) - 1ULL; // low 48
-    inline constexpr NGIN::UInt64 kEntityGenerationMask = (NGIN::UInt64(1) << kEntityGenerationBits) - 1ULL; // low 16
-    inline constexpr NGIN::UInt64 kEntityGenerationShift = kEntityIndexBits;
+    namespace detail
+    {
+        struct EntityAllocatorTestAccess;
+        [[nodiscard]] constexpr EntityId MakeEntityId(NGIN::UInt64 index, NGIN::UInt32 generation) noexcept;
 
-    inline constexpr EntityId NullEntityId = 0ULL;
+        inline constexpr NGIN::UInt64 kEntityIndexBits       = 32ULL;
+        inline constexpr NGIN::UInt64 kEntityGenerationBits  = 32ULL;
+        inline constexpr NGIN::UInt64 kEntityIndexMask       = (NGIN::UInt64(1) << kEntityIndexBits) - 1ULL;
+        inline constexpr NGIN::UInt64 kEntityGenerationMask  = (NGIN::UInt64(1) << kEntityGenerationBits) - 1ULL;
+        inline constexpr NGIN::UInt64 kEntityGenerationShift = kEntityIndexBits;
+    }
 
-    [[nodiscard]] inline constexpr NGIN::UInt64 GetEntityIndex(EntityId id) noexcept
+    struct EntityId final
     {
-        return id & kEntityIndexMask;
-    }
-    [[nodiscard]] inline constexpr NGIN::UInt16 GetEntityGeneration(EntityId id) noexcept
+        constexpr EntityId() noexcept = default;
+
+        [[nodiscard]] explicit constexpr operator bool() const noexcept
+        {
+            return m_value != 0;
+        }
+
+        [[nodiscard]] constexpr auto operator<=>(const EntityId&) const noexcept = default;
+
+        [[nodiscard]] constexpr NGIN::UInt64 PackedValue() const noexcept
+        {
+            return m_value;
+        }
+
+    private:
+        explicit constexpr EntityId(NGIN::UInt64 value) noexcept
+            : m_value(value)
+        {
+        }
+
+        NGIN::UInt64 m_value {0};
+
+        friend constexpr EntityId detail::MakeEntityId(NGIN::UInt64, NGIN::UInt32) noexcept;
+    };
+
+    inline constexpr EntityId NullEntityId {};
+
+    [[nodiscard]] inline constexpr NGIN::UInt32 GetEntityIndex(EntityId id) noexcept
     {
-        return static_cast<NGIN::UInt16>((id >> kEntityGenerationShift) & kEntityGenerationMask);
+        return static_cast<NGIN::UInt32>(id.PackedValue() & detail::kEntityIndexMask);
     }
-    [[nodiscard]] inline constexpr EntityId MakeEntityId(NGIN::UInt64 index, NGIN::UInt16 generation) noexcept
+
+    [[nodiscard]] inline constexpr NGIN::UInt32 GetEntityGeneration(EntityId id) noexcept
     {
-        return (static_cast<NGIN::UInt64>(generation) << kEntityGenerationShift) | (index & kEntityIndexMask);
+        return static_cast<NGIN::UInt32>(
+            (id.PackedValue() >> detail::kEntityGenerationShift) & detail::kEntityGenerationMask);
     }
-    [[nodiscard]] inline constexpr bool IsNull(EntityId id) noexcept { return id == NullEntityId; }
+
+    namespace detail
+    {
+        [[nodiscard]] inline constexpr EntityId MakeEntityId(
+            NGIN::UInt64 index,
+            NGIN::UInt32 generation) noexcept
+        {
+            return EntityId {
+                (static_cast<NGIN::UInt64>(generation) << kEntityGenerationShift) |
+                (index & kEntityIndexMask)
+            };
+        }
+    }
+
+    [[nodiscard]] inline constexpr bool IsNull(EntityId id) noexcept
+    {
+        return !static_cast<bool>(id);
+    }
 
     /// @brief Free-list entity allocator with generation counters.
     class NGIN_ECS_API EntityAllocator
@@ -42,16 +94,34 @@ namespace NGIN::ECS
         [[nodiscard]] bool      IsAlive(EntityId id) const noexcept;
         [[nodiscard]] NGIN::UInt64 AliveCount() const noexcept { return m_aliveCount; }
 
-        void Clear() noexcept;
+        void Clear();
 
-        // Introspection helpers
-        [[nodiscard]] NGIN::UInt16 GenerationAtIndex(NGIN::UInt64 index) const noexcept;
+        [[nodiscard]] NGIN::UInt32 GenerationAtIndex(NGIN::UInt64 index) const noexcept;
 
     private:
-        NGIN::Containers::Vector<NGIN::UInt16> m_generations; // per-index generation
-        NGIN::Containers::Vector<NGIN::UInt64> m_freeList;    // stack of free indices
-        NGIN::UInt64                            m_aliveCount {0};
+        enum class SlotState : NGIN::UInt8
+        {
+            Free,
+            Alive,
+            Retired,
+        };
+
+        NGIN::Containers::Vector<NGIN::UInt32> m_generations;
+        NGIN::Containers::Vector<SlotState>    m_states;
+        NGIN::Containers::Vector<NGIN::UInt32> m_freeList;
+        NGIN::UInt64                           m_aliveCount {0};
+
+        friend struct detail::EntityAllocatorTestAccess;
     };
 
 }// namespace NGIN::ECS
+
+template<>
+struct std::hash<NGIN::ECS::EntityId>
+{
+    [[nodiscard]] std::size_t operator()(NGIN::ECS::EntityId entity) const noexcept
+    {
+        return std::hash<NGIN::UInt64> {}(entity.PackedValue());
+    }
+};
 

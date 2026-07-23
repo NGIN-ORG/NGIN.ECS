@@ -6,6 +6,10 @@
 #include <NGIN/ECS/World.hpp>
 #include <NGIN/ECS/Query.hpp>
 
+#include "TestAccess.hpp"
+
+#include <limits>
+
 namespace
 {
     struct Tag
@@ -27,7 +31,7 @@ TEST_CASE("Added is row granular for mixed old and new rows", "[ECS][ChangeDetec
         (void)world.Spawn(Tag{});
     }
 
-    world.NextEpoch();
+    world.AdvanceTick();
     for (int i = 0; i < 3; ++i)
     {
         (void)world.Spawn(Tag{});
@@ -35,12 +39,12 @@ TEST_CASE("Added is row granular for mixed old and new rows", "[ECS][ChangeDetec
 
     NGIN::UIntSize recentAdds = 0;
     NGIN::ECS::Query<NGIN::ECS::Added<Tag>> recentQuery {world};
-    recentQuery.ForEach([&](const NGIN::ECS::RowView&) { ++recentAdds; });
+    recentQuery.ForEach([&](auto) { ++recentAdds; });
     CHECK(recentAdds == 3U);
 
     NGIN::UIntSize allAdds = 0;
     NGIN::ECS::Query<NGIN::ECS::Added<Tag>> sinceStartQuery {world, 0};
-    sinceStartQuery.ForEach([&](const NGIN::ECS::RowView&) { ++allAdds; });
+    sinceStartQuery.ForEach([&](auto) { ++allAdds; });
     CHECK(allAdds == 11U);
 }
 
@@ -51,14 +55,14 @@ TEST_CASE("Added tracks component migration per entity", "[ECS][ChangeDetection]
     const auto untouched = world.Spawn(Transform{1});
     const auto tagged    = world.Spawn(Transform{2});
 
-    world.NextEpoch();
+    world.AdvanceTick();
     world.Add<Tag>(tagged, Tag{});
 
     NGIN::UIntSize addedCount = 0;
     bool sawTagged = false;
     bool sawUntouched = false;
     NGIN::ECS::Query<NGIN::ECS::Added<Tag>> query {world};
-    query.ForEach([&](const NGIN::ECS::RowView& row) {
+    query.ForEach([&](auto row) {
       ++addedCount;
       sawTagged = sawTagged || row.Entity() == tagged;
       sawUntouched = sawUntouched || row.Entity() == untouched;
@@ -79,17 +83,15 @@ TEST_CASE("Changed is row granular and explicit", "[ECS][ChangeDetection]")
         entities.EmplaceBack(world.Spawn(Transform{i}));
     }
 
-    world.NextEpoch();
-    world.GetMut<Transform>(entities[1]).value += 10;
-    world.MarkChanged<Transform>(entities[1]);
-    world.GetMut<Transform>(entities[4]).value += 20;
-    world.MarkChanged<Transform>(entities[4]);
+    world.AdvanceTick();
+    world.GetMutable<Transform>(entities[1]).value += 10;
+    world.GetMutable<Transform>(entities[4]).value += 20;
 
     NGIN::UIntSize changedCount = 0;
     bool sawOne = false;
     bool sawFour = false;
     NGIN::ECS::Query<NGIN::ECS::Changed<Transform>> query {world};
-    query.ForEach([&](const NGIN::ECS::RowView& row) {
+    query.ForEach([&](auto row) {
       ++changedCount;
       sawOne  = sawOne  || row.Entity() == entities[1];
       sawFour = sawFour || row.Entity() == entities[4];
@@ -99,9 +101,41 @@ TEST_CASE("Changed is row granular and explicit", "[ECS][ChangeDetection]")
     CHECK(sawOne);
     CHECK(sawFour);
 
-    world.NextEpoch();
+    world.AdvanceTick();
     changedCount = 0;
     NGIN::ECS::Query<NGIN::ECS::Changed<Transform>> nextFrameQuery {world};
-    nextFrameQuery.ForEach([&](const NGIN::ECS::RowView&) { ++changedCount; });
+    nextFrameQuery.ForEach([&](auto) { ++changedCount; });
     CHECK(changedCount == 0U);
+}
+
+TEST_CASE("Change filtering remains correct across tick rollover",
+          "[ECS][ChangeDetection]")
+{
+    NGIN::ECS::World world;
+    const auto entity = world.Spawn(Transform {1});
+    constexpr auto maximum = (std::numeric_limits<NGIN::UInt64>::max)();
+
+    NGIN::ECS::detail::WorldTestAccess::SetTicks(world, maximum, maximum - 1);
+    world.Set<Transform>(entity, Transform {2});
+
+    NGIN::UIntSize beforeRollover = 0;
+    NGIN::ECS::Query<
+        NGIN::ECS::Read<Transform>,
+        NGIN::ECS::Changed<Transform>> first {world, maximum - 1};
+    first.ForEach([&](auto) { ++beforeRollover; });
+    CHECK(beforeRollover == 1U);
+
+    world.AdvanceTick();
+    CHECK(world.CurrentTick() == 0U);
+    world.Set<Transform>(entity, Transform {3});
+
+    NGIN::UIntSize afterRollover = 0;
+    NGIN::ECS::Query<
+        NGIN::ECS::Read<Transform>,
+        NGIN::ECS::Changed<Transform>> second {world, maximum};
+    second.ForEach([&](auto row) {
+        CHECK(row.template Get<Transform>().value == 3);
+        ++afterRollover;
+    });
+    CHECK(afterRollover == 1U);
 }

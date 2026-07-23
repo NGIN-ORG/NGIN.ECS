@@ -1,126 +1,127 @@
-# Quick Start
+# Ten-Minute Quick Start
 
-This guide shows the normal first workflow with `NGIN.ECS`:
+## 1. Link The Library
 
-1. define component types
-2. spawn entities into a `World`
-3. iterate matching rows with a `Query`
-4. group logic into systems and run them with a `Scheduler`
+```cmake
+find_package(NGINECS 0.2 CONFIG REQUIRED)
 
-## The Smallest Loop
-
-```cpp
-#include <NGIN/ECS/World.hpp>
-#include <NGIN/ECS/Query.hpp>
-
-struct Transform { float x, y, z; };
-struct Velocity  { float vx, vy, vz; };
-
-int main()
-{
-    NGIN::ECS::World world;
-
-    (void)world.Spawn(
-        Transform{0.0f, 0.0f, 0.0f},
-        Velocity{1.0f, 0.0f, 0.0f}
-    );
-
-    NGIN::ECS::Query<NGIN::ECS::Write<Transform>, NGIN::ECS::Read<Velocity>> query {world};
-    query.ForEach([&](const NGIN::ECS::RowView& row) {
-        auto&       transform = row.Write<Transform>();
-        const auto& velocity  = row.Read<Velocity>();
-
-        transform.x += velocity.vx;
-        transform.y += velocity.vy;
-        transform.z += velocity.vz;
-
-        row.MarkChanged<Transform>();
-    });
-}
+add_executable(ECSQuickStart main.cpp)
+target_link_libraries(ECSQuickStart PRIVATE NGIN::ECS)
+target_compile_features(ECSQuickStart PRIVATE cxx_std_23)
+set_target_properties(ECSQuickStart PROPERTIES CXX_EXTENSIONS OFF)
 ```
 
-What to notice:
+Source-tree integration can use `add_subdirectory`; see
+[Installation](Installation.md).
 
-- `Spawn(...)` creates an entity and places it in storage based on its component set
-- `Query<Write<Transform>, Read<Velocity>>` only matches rows that have both components
-- iteration is row-based, not object-based
-- writes are explicit, and change tracking is explicit too
+## 2. Define Components
 
-## A Slightly More Realistic Example
+Components are ordinary values:
 
 ```cpp
-#include <NGIN/ECS/World.hpp>
-#include <NGIN/ECS/Query.hpp>
-#include <NGIN/ECS/Scheduler.hpp>
+struct Position { float X; float Y; };
+struct Velocity { float X; float Y; };
+struct Disabled {};
+```
 
-struct Transform { float x, y, z; };
-struct Velocity  { float vx, vy, vz; };
-struct PlayerTag {};
+`Disabled` is an empty tag. Components do not inherit from an ECS base class.
 
-int main()
-{
-    using namespace NGIN::ECS;
+## 3. Spawn And Access Entities
 
-    World world;
+```cpp
+NGIN::ECS::World world;
+const auto entity = world.Spawn(
+    Position {0.0f, 0.0f},
+    Velocity {2.0f, 1.0f});
 
-    for (int i = 0; i < 128; ++i)
+const Position& position = world.Get<Position>(entity);
+Position& writable = world.GetMutable<Position>(entity);
+writable.X = position.X + 1.0f;
+```
+
+`GetMutable` marks `Position` changed immediately. Use `TryGet` and
+`TryGetMutable` when absence is normal.
+
+## 4. Query Data
+
+```cpp
+NGIN::ECS::Query<
+    NGIN::ECS::Write<Position>,
+    NGIN::ECS::Read<Velocity>,
+    NGIN::ECS::Without<Disabled>> moving {world};
+
+moving.ForEach([](auto row) {
+    auto& position = row.template Get<Position>();
+    const auto& velocity = row.template Get<Velocity>();
+    position.X += velocity.X;
+    position.Y += velocity.Y;
+});
+```
+
+The query declaration controls access. `Read<Velocity>` cannot produce a
+mutable reference, and an undeclared component cannot be retrieved.
+
+## 5. Defer Structural Changes
+
+Queries reject immediate spawn, despawn, add, remove, and clear while
+iterating. Record them instead:
+
+```cpp
+NGIN::ECS::Commands commands;
+
+moving.ForEach([&](auto row) {
+    if (row.template Get<Position>().X > 100.0f)
     {
-        (void)world.Spawn(
-            Transform{float(i), 0.0f, 0.0f},
-            Velocity{1.0f, 2.0f, 3.0f},
-            PlayerTag{}
-        );
+        commands.Add<Disabled>(row.Entity(), Disabled {});
     }
+});
 
-    auto moveSystem = MakeSystem("Move", [](Query<Write<Transform>, Read<Velocity>>& query) {
-        query.ForEach([&](const RowView& row) {
-            auto&       transform = row.Write<Transform>();
-            const auto& velocity  = row.Read<Velocity>();
-            transform.x += velocity.vx;
-            transform.y += velocity.vy;
-            transform.z += velocity.vz;
-            row.MarkChanged<Transform>();
+commands.Flush(world);
+```
+
+A deferred spawn can be targeted before flush:
+
+```cpp
+const auto pending = commands.Spawn(Position {});
+commands.Add<Velocity>(pending, Velocity {1.0f, 0.0f});
+commands.Flush(world);
+```
+
+## 6. Run Systems
+
+```cpp
+NGIN::ECS::Scheduler scheduler;
+
+const auto move = scheduler.AddSystem(
+    "Move",
+    [](NGIN::ECS::Query<
+        NGIN::ECS::Write<Position>,
+        NGIN::ECS::Read<Velocity>>& query) {
+        query.ForEach([](auto row) {
+            row.template Get<Position>().X +=
+                row.template Get<Velocity>().X;
         });
     });
 
-    Scheduler scheduler;
-    scheduler.Register(moveSystem);
-    scheduler.Build();
-    scheduler.Run(world);
-}
+const auto disable = scheduler.AddSystem(
+    "DisableFarAway",
+    [](NGIN::ECS::Query<NGIN::ECS::Read<Position>>& query,
+       NGIN::ECS::Commands& commands) {
+        query.ForEach([&](auto row) {
+            if (row.template Get<Position>().X > 100.0f)
+            {
+                commands.Add<Disabled>(row.Entity(), Disabled {});
+            }
+        });
+    });
+
+scheduler.After(disable, move);
+scheduler.Run(world);
 ```
 
-## First Concepts To Keep In Mind
+`Run` rebuilds a changed plan automatically, advances the world tick once, runs
+systems serially, and flushes command barriers between stages.
 
-### Entities are handles, not objects
-
-An `EntityId` identifies a row in ECS storage. It does not own behavior and it is not a class hierarchy node.
-
-### Components are data
-
-Keep components focused on state. `NGIN.ECS` supports normal C++ types, including:
-
-- trivial structs
-- `std::string`
-- `std::vector<T>`
-- move-only wrappers
-
-### Queries define the data shape
-
-A query is how you say:
-
-> “Give me every live row that looks like this.”
-
-### Systems define execution shape
-
-A scheduler system is just a callable whose parameter types describe what it needs:
-
-- `Query<...>&`
-- `Commands&`
-- `ExclusiveWorld`
-
-## What To Read Next
-
-- [Entities.md](Entities.md) for `World` and entity operations
-- [Queries.md](Queries.md) for terms and iteration APIs
-- [Systems.md](Systems.md) for scheduler usage
+The complete maintained programs are in `examples/QuickStart`,
+`examples/ChangeDetection`, and the NGIN package consumer
+`Examples/Hello.ECS`.

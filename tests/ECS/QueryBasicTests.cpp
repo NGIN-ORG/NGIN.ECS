@@ -5,6 +5,9 @@
 
 #include <NGIN/ECS/World.hpp>
 #include <NGIN/ECS/Query.hpp>
+#include <NGIN/ECS/Commands.hpp>
+
+#include <stdexcept>
 
 namespace
 {
@@ -39,13 +42,12 @@ TEST_CASE("Queries update transforms and expose entities", "[ECS][Query]")
     }
 
     NGIN::ECS::Query<NGIN::ECS::Write<Transform>, NGIN::ECS::Read<Velocity>> query {world};
-    query.ForEach([&](const NGIN::ECS::RowView& row) {
-      auto&       transform = row.Write<Transform>();
-      const auto& velocity  = row.Read<Velocity>();
+    query.ForEach([&](auto row) {
+      auto&       transform = row.template Get<Transform>();
+      const auto& velocity  = row.template Get<Velocity>();
       transform.x += velocity.vx * 2.0f;
       transform.y += velocity.vy * 2.0f;
       transform.z += velocity.vz * 2.0f;
-      row.MarkChanged<Transform>();
       CHECK(world.IsAlive(row.Entity()));
     });
 
@@ -75,17 +77,17 @@ TEST_CASE("Optional, With, and Without terms filter correctly", "[ECS][Query]")
 
     NGIN::ECS::Query<
         NGIN::ECS::Read<Transform>,
-        NGIN::ECS::Opt<Velocity>,
+        NGIN::ECS::Optional<Velocity>,
         NGIN::ECS::With<PlayerTag>,
         NGIN::ECS::Without<Disabled>
     > query {world};
 
-    query.ForChunks([&](const NGIN::ECS::ChunkView& chunk) {
+    query.ForEachChunk([&](const auto& chunk) {
       for (NGIN::UIntSize rowIndex = 0; rowIndex < chunk.Count(); ++rowIndex)
       {
         ++matched;
         const auto entity = chunk.EntityAt(rowIndex);
-        const auto* velocity = chunk.TryRead<Velocity>(rowIndex);
+        const auto* velocity = chunk.template TryGet<Velocity>(rowIndex);
         if (velocity)
         {
             ++withOptionalVelocity;
@@ -103,3 +105,126 @@ TEST_CASE("Optional, With, and Without terms filter correctly", "[ECS][Query]")
     CHECK(withOptionalVelocity == 1U);
     CHECK(withoutOptionalVelocity == 1U);
 }
+
+TEST_CASE("Write access marks changed automatically", "[ECS][Query]")
+{
+    NGIN::ECS::World world;
+    (void)world.Spawn(Transform {1, 2, 3});
+    (void)world.Spawn(Transform {4, 5, 6});
+    world.AdvanceTick();
+
+    NGIN::ECS::Query<NGIN::ECS::Write<Transform>> writeQuery {world};
+    writeQuery.ForEach([](auto row) {
+        row.template Get<Transform>().x += 10.0f;
+    });
+
+    NGIN::UIntSize changed = 0;
+    NGIN::ECS::Query<
+        NGIN::ECS::Read<Transform>,
+        NGIN::ECS::Changed<Transform>> changedQuery {world};
+    changedQuery.ForEach([&](auto row) {
+        CHECK(row.template Get<Transform>().x >= 11.0f);
+        ++changed;
+    });
+    CHECK(changed == 2U);
+}
+
+TEST_CASE("Active queries reject direct mutation and restore their guard",
+          "[ECS][Query]")
+{
+    NGIN::ECS::World world;
+    const auto entity = world.Spawn(Transform {1, 2, 3});
+    NGIN::ECS::Query<NGIN::ECS::Read<Transform>> query {world};
+
+    CHECK_THROWS_AS(
+        query.ForEach([&](auto) {
+            world.Despawn(entity);
+        }),
+        std::logic_error);
+
+    CHECK(world.IsAlive(entity));
+    const auto later = world.Spawn(Transform {4, 5, 6});
+    CHECK(world.IsAlive(later));
+}
+
+TEST_CASE("Read-only queries may be nested", "[ECS][Query]")
+{
+    NGIN::ECS::World world;
+    (void)world.Spawn(Transform {1, 2, 3});
+    (void)world.Spawn(Transform {4, 5, 6});
+
+    NGIN::UIntSize pairs = 0;
+    NGIN::ECS::Query<NGIN::ECS::Read<Transform>> outer {world};
+    outer.ForEach([&](auto) {
+        NGIN::ECS::Query<NGIN::ECS::Read<Transform>> inner {world};
+        inner.ForEach([&](auto) { ++pairs; });
+    });
+    CHECK(pairs == 4U);
+}
+
+TEST_CASE("Mutable queries cannot be nested", "[ECS][Query]")
+{
+    NGIN::ECS::World world;
+    (void)world.Spawn(Transform {1, 2, 3});
+
+    NGIN::ECS::Query<NGIN::ECS::Read<Transform>> outer {world};
+    CHECK_THROWS_AS(
+        outer.ForEach([&](auto) {
+            NGIN::ECS::Query<NGIN::ECS::Write<Transform>> inner {world};
+            inner.ForEach([](auto) {});
+        }),
+        std::logic_error);
+
+    NGIN::ECS::Query<NGIN::ECS::Write<Transform>> later {world};
+    CHECK_NOTHROW(later.ForEach([](auto row) {
+        row.template Get<Transform>().x += 1.0f;
+    }));
+}
+
+TEST_CASE("Every immediate mutation is guarded during iteration",
+          "[ECS][Query]")
+{
+    NGIN::ECS::World world;
+    const auto entity = world.Spawn(Transform {1, 2, 3}, Velocity {1, 2, 3});
+    NGIN::ECS::Query<NGIN::ECS::Read<Transform>> query {world};
+
+    CHECK_THROWS_AS(query.ForEach([&](auto) {
+        (void)world.Spawn(Transform {});
+    }), std::logic_error);
+    CHECK_THROWS_AS(query.ForEach([&](auto) {
+        world.Despawn(entity);
+    }), std::logic_error);
+    CHECK_THROWS_AS(query.ForEach([&](auto) {
+        world.Add<PlayerTag>(entity, PlayerTag {});
+    }), std::logic_error);
+    CHECK_THROWS_AS(query.ForEach([&](auto) {
+        (void)world.Remove<Velocity>(entity);
+    }), std::logic_error);
+    CHECK_THROWS_AS(query.ForEach([&](auto) {
+        world.Clear();
+    }), std::logic_error);
+    CHECK_THROWS_AS(query.ForEach([&](auto) {
+        world.Set<Transform>(entity, Transform {});
+    }), std::logic_error);
+
+    query.ForEach([&](auto) {
+        CHECK(world.TryGetMutable<Transform>(entity) == nullptr);
+        NGIN::ECS::Commands commands;
+        (void)commands.Spawn(Transform {});
+        CHECK(commands.Size() == 1U);
+    });
+
+    CHECK_THROWS_AS(
+        query.ForEachChunk([](const auto&) {
+            throw std::runtime_error("callback");
+        }),
+        std::runtime_error);
+    CHECK_NOTHROW(world.Set<Transform>(entity, Transform {4, 5, 6}));
+}
+
+static_assert(NGIN::ECS::detail::QueryTermsValidV<
+              NGIN::ECS::Read<Transform>,
+              NGIN::ECS::Changed<Transform>>);
+static_assert(!NGIN::ECS::detail::QueryTermsValidV<
+              NGIN::ECS::Read<Transform>,
+              NGIN::ECS::With<Transform>>);

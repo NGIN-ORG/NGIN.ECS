@@ -1,160 +1,84 @@
-# NGIN.ECS API Guide
+# API Summary
 
-This is a compact public-surface guide for `include/NGIN/ECS`.
+Include all normal APIs with:
 
-## Main Headers
+```cpp
+#include <NGIN/ECS/ECS.hpp>
+```
 
-Use the focused headers that match your need:
+## World
 
-- `#include <NGIN/ECS/Entity.hpp>`
-- `#include <NGIN/ECS/World.hpp>`
-- `#include <NGIN/ECS/Query.hpp>`
-- `#include <NGIN/ECS/Commands.hpp>`
-- `#include <NGIN/ECS/Scheduler.hpp>`
-- `#include <NGIN/ECS/TypeRegistry.hpp>`
+```cpp
+EntityId Spawn();
+EntityId Spawn(Cs&&...);
+void Despawn(EntityId);
+bool IsAlive(EntityId) const;
+UInt64 AliveCount() const;
+void Clear();
 
-## `Entity.hpp`
+bool Has<T>(EntityId) const;
+const T* TryGet<T>(EntityId) const;
+const T& Get<T>(EntityId) const;
+T* TryGetMutable<T>(EntityId);
+T& GetMutable<T>(EntityId);
 
-### Types and constants
+void Add<T>(EntityId, T);
+bool Remove<T>(EntityId);
+void Set<T>(EntityId, T);
+void MarkChanged<T>(EntityId);
 
-- `using EntityId = NGIN::UInt64`
-- `NullEntityId`
+UInt64 CurrentTick() const;
+UInt64 PreviousTick() const;
+void AdvanceTick();
+WorldStats Stats() const;
+```
 
-### Helpers
+## Query
 
-- `GetEntityIndex(EntityId)`
-- `GetEntityGeneration(EntityId)`
-- `MakeEntityId(index, generation)`
-- `IsNull(EntityId)`
+Terms are `Read<T>`, `Write<T>`, `Optional<T>`, `With<T>`, `Without<T>`,
+`Added<T>`, and `Changed<T>`.
 
-## `World.hpp`
+```cpp
+Query<Terms...> query {world};
+Query<Terms...> query {world, sinceTick};
 
-### Frame and lifecycle
+query.ForEach(callback);
+query.ForEachChunk(callback);
+```
 
-- `CurrentEpoch()`
-- `PreviousEpoch()`
-- `NextEpoch()`
-- `AliveCount()`
-- `Clear()`
-- `IsAlive(entity)`
+Rows expose `Entity`, constrained `Get<T>`, constrained `TryGet<T>`, and
+explicit `MarkChanged<T>` for declared writes. Chunk views expose `Count`,
+`Row`, `EntityAt`, `Has`, and the same constrained component access by index.
 
-### Entity creation and destruction
+## Commands
 
-- `Spawn()`
-- `Spawn(Cs&&...)`
-- `Despawn(entity)`
+```cpp
+DeferredEntity Spawn(Cs&&...);
+void Despawn(EntityId or DeferredEntity);
+void Add<T>(target, T);
+void Remove<T>(target);
+void Set<T>(target, T);
+void Flush(World&);
+void Clear();
+UIntSize Size() const;
+```
 
-### Direct component access
+## Scheduler
 
-- `Has<T>(entity)`
-- `TryGet<T>(entity)`
-- `TryGetMut<T>(entity)`
-- `Get<T>(entity)`
-- `GetMut<T>(entity)`
+```cpp
+SystemId AddSystem(name, callable);
+SystemId AddExclusiveSystem(name, callable);
+void Before(SystemId first, SystemId second);
+void After(SystemId first, SystemId second);
+void Build();
+void Run(World&);
+```
 
-### Structural changes
+Read-only diagnostics expose plan state, systems, stages, access sets, barrier
+flags, last-run ticks, and explicit ordering edges.
 
-- `Add<T>(entity, value)`
-- `Remove<T>(entity)`
-- `Set<T>(entity, value)`
-- `MarkChanged<T>(entity)`
+## Detail Boundary
 
-## `Query.hpp`
-
-### Terms
-
-- `Read<T>`
-- `Write<T>`
-- `Opt<T>`
-- `With<T>`
-- `Without<T>`
-- `Added<T>`
-- `Changed<T>`
-
-### Query
-
-- `Query<Terms...>(world)`
-- `Query<Terms...>(world, sinceTick)`
-- `SinceTick()`
-- `Metadata()`
-- `ForEach(fn)`
-- `ForChunks(fn)`
-- lowercase aliases `each(...)` and `for_chunks(...)`
-
-### `RowView`
-
-- `Entity()`
-- `Read<T>()`
-- `Write<T>()`
-- `TryRead<T>()`
-- `TryWrite<T>()`
-- `MarkChanged<T>()`
-
-### `ChunkView`
-
-- `Count()`
-- `Row(i)`
-- `EntityAt(i)`
-- `Has<T>()`
-- `Read<T>(i)`
-- `Write<T>(i)`
-- `TryRead<T>(i)`
-- `TryWrite<T>(i)`
-- `MarkChanged<T>(i)`
-- `AddedTick<T>(i)`
-- `ChangedTick<T>(i)`
-
-## `Commands.hpp`
-
-### Queueing operations
-
-- `Spawn(Cs&&...)`
-- `Despawn(entity)`
-- `Add<T>(entity, value)`
-- `Remove<T>(entity)`
-- `Set<T>(entity, value)`
-- `ClearWorld()`
-
-### Buffer management
-
-- `Flush(world)`
-- `Clear()`
-- `Size()`
-
-## `Scheduler.hpp`
-
-### Builders
-
-- `MakeSystem(name, callable)`
-- `MakeExclusiveSystem(name, callable)`
-
-### Param wrapper
-
-- `ExclusiveWorld`
-
-### Scheduler
-
-- `Register(system)`
-- `Build()`
-- `Run(world)`
-- `StageCount()`
-- `StageAt(i)`
-
-## `TypeRegistry.hpp`
-
-### Type ids
-
-- `TypeId`
-- `GetTypeId<T>()`
-
-### Metadata
-
-- `ComponentInfo`
-- `DescribeComponent<T>()`
-
-## Current Caveats
-
-- `Write<T>` does not automatically mark `T` changed; call `MarkChanged<T>()` after mutating.
-- `World::Add<T>` and `World::Set<T>` currently expect the provided value type to match `T` exactly.
-- Systems that take `Commands&` are currently staged as exclusive so command-producing systems always get a barrier.
-- `ECS.hpp` still only exposes the legacy `ParseInt` and `LibraryName` helpers; it is not the umbrella ECS entry point yet.
+`Archetype`, `Chunk`, operation tables, metadata test policies, and storage
+allocation hooks are implementation details. Public code must not depend on
+headers under `NGIN/ECS/Detail`.

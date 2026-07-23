@@ -54,6 +54,39 @@
         "NGIN_BASE_BUILD_EXAMPLES": "OFF",
         "NGIN_BASE_BUILD_BENCHMARKS": "OFF"
       }
+    },
+    {
+      "name": "benchmark-gate",
+      "description": "Build tests, examples, benchmarks, and the local regression gate",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/benchmark-gate",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "NGIN_ECS_BUILD_TESTS": "ON",
+        "NGIN_ECS_BUILD_EXAMPLES": "ON",
+        "NGIN_ECS_BUILD_BENCHMARKS": "ON",
+        "NGIN_ECS_ENFORCE_BENCHMARK_BASELINE": "ON",
+        "NGIN_BASE_BUILD_TESTS": "OFF",
+        "NGIN_BASE_BUILD_EXAMPLES": "OFF",
+        "NGIN_BASE_BUILD_BENCHMARKS": "OFF"
+      }
+    },
+    {
+      "name": "sanitizers",
+      "description": "Clang/GCC AddressSanitizer and UndefinedBehaviorSanitizer",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/sanitizers",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "NGIN_ECS_BUILD_TESTS": "ON",
+        "NGIN_ECS_BUILD_EXAMPLES": "ON",
+        "NGIN_ECS_BUILD_BENCHMARKS": "OFF",
+        "NGIN_BASE_BUILD_TESTS": "OFF",
+        "NGIN_BASE_BUILD_EXAMPLES": "OFF",
+        "NGIN_BASE_BUILD_BENCHMARKS": "OFF"
+      }
     }
   ],
   "buildPresets": [
@@ -136,6 +169,56 @@
       "targets": [
         "all"
       ]
+    },
+    {
+      "name": "benchmark-gate",
+      "configurePreset": "benchmark-gate",
+      "description": "Build the release benchmark gate",
+      "jobs": 4,
+      "targets": [
+        "all"
+      ]
+    },
+    {
+      "name": "sanitizers",
+      "configurePreset": "sanitizers",
+      "description": "Build ASan/UBSan tests",
+      "jobs": 4,
+      "targets": [
+        "all"
+      ]
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "tests-debug",
+      "configurePreset": "tests",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "tests-release",
+      "configurePreset": "tests",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "benchmark-gate",
+      "configurePreset": "benchmark-gate",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "sanitizers",
+      "configurePreset": "sanitizers",
+      "output": {
+        "outputOnFailure": true
+      }
     }
   ]
 }

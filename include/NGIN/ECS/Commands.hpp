@@ -3,23 +3,55 @@
 #include <NGIN/ECS/Export.hpp>
 #include <NGIN/ECS/World.hpp>
 #include <NGIN/Containers/Vector.hpp>
+#include <NGIN/Memory/SystemAllocator.hpp>
 
 #include <cstddef>
+#include <limits>
 #include <new>
+#include <stdexcept>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 
 namespace NGIN::ECS
 {
+    class Commands;
+
+    class DeferredEntity final
+    {
+    public:
+        DeferredEntity() noexcept = default;
+
+        [[nodiscard]] explicit operator bool() const noexcept
+        {
+            return m_owner != nullptr;
+        }
+
+        [[nodiscard]] auto operator<=>(const DeferredEntity&) const noexcept = default;
+
+    private:
+        DeferredEntity(const Commands* owner,
+                       NGIN::UInt64 generation,
+                       NGIN::UIntSize index) noexcept
+            : m_owner(owner), m_generation(generation), m_index(index)
+        {
+        }
+
+        const Commands* m_owner {nullptr};
+        NGIN::UInt64    m_generation {0};
+        NGIN::UIntSize  m_index {0};
+
+        friend class Commands;
+    };
+
     class NGIN_ECS_API Commands
     {
     public:
         Commands() = default;
-        Commands(const Commands&)            = delete;
+        Commands(const Commands&) = delete;
         Commands& operator=(const Commands&) = delete;
-        Commands(Commands&&)                 = delete;
-        Commands& operator=(Commands&&)      = delete;
+        Commands(Commands&&) = delete;
+        Commands& operator=(Commands&&) = delete;
 
         ~Commands()
         {
@@ -27,75 +59,146 @@ namespace NGIN::ECS
         }
 
         template<typename... Cs>
-        void Spawn(Cs&&... components)
+        DeferredEntity Spawn(Cs&&... components)
         {
+            static_assert(detail::UniqueComponentsV<Cs...>,
+                          "Commands::Spawn cannot contain duplicate component types.");
+            const auto deferredIndex = m_deferredEntities.Size();
+            m_deferredEntities.EmplaceBack(NullEntityId);
             using Operation = SpawnOperation<std::decay_t<Cs>...>;
-            StoreOperation<Operation>(std::forward<Cs>(components)...);
+            try
+            {
+                StoreOperation<Operation>(
+                    deferredIndex,
+                    std::forward<Cs>(components)...);
+            }
+            catch (...)
+            {
+                m_deferredEntities.PopBack();
+                throw;
+            }
+            return DeferredEntity {this, m_generation, deferredIndex};
         }
 
-        void Despawn(EntityId entityId)
+        void Despawn(EntityId entity)
         {
-            StoreOperation<DespawnOperation>(entityId);
+            StoreOperation<DespawnOperation>(MakeTarget(entity));
+        }
+
+        void Despawn(DeferredEntity entity)
+        {
+            StoreOperation<DespawnOperation>(MakeTarget(entity));
         }
 
         template<typename T, typename U>
-        void Add(EntityId entityId, U&& value)
+        void Add(EntityId entity, U&& value)
         {
-            using Operation = AddOperation<T, std::decay_t<U>>;
-            StoreOperation<Operation>(entityId, std::forward<U>(value));
+            StoreAdd<T>(MakeTarget(entity), std::forward<U>(value));
+        }
+
+        template<typename T, typename U>
+        void Add(DeferredEntity entity, U&& value)
+        {
+            StoreAdd<T>(MakeTarget(entity), std::forward<U>(value));
         }
 
         template<typename T>
-        void Remove(EntityId entityId)
+        void Remove(EntityId entity)
         {
-            using Operation = RemoveOperation<T>;
-            StoreOperation<Operation>(entityId);
+            StoreOperation<RemoveOperation<T>>(MakeTarget(entity));
+        }
+
+        template<typename T>
+        void Remove(DeferredEntity entity)
+        {
+            StoreOperation<RemoveOperation<T>>(MakeTarget(entity));
         }
 
         template<typename T, typename U>
-        void Set(EntityId entityId, U&& value)
+        void Set(EntityId entity, U&& value)
         {
-            using Operation = SetOperation<T, std::decay_t<U>>;
-            StoreOperation<Operation>(entityId, std::forward<U>(value));
+            StoreSet<T>(MakeTarget(entity), std::forward<U>(value));
         }
 
-        void ClearWorld()
+        template<typename T, typename U>
+        void Set(DeferredEntity entity, U&& value)
         {
-            StoreOperation<ClearWorldOperation>();
+            StoreSet<T>(MakeTarget(entity), std::forward<U>(value));
         }
 
         void Clear() noexcept
         {
+            if (m_flushing || m_clearing)
+            {
+                return;
+            }
+
+            m_clearing = true;
             for (NGIN::UIntSize index = 0; index < m_records.Size(); ++index)
             {
-                m_records[index].Destroy(m_storage.data() + m_records[index].Offset);
+                DestroyRecord(m_records[index]);
             }
             m_records.Clear();
-            m_storage.Clear();
+            InvalidateDeferredEntities();
+            m_clearing = false;
         }
 
         void Flush(World& world)
         {
-            for (NGIN::UIntSize index = 0; index < m_records.Size(); ++index)
+            if (m_flushing)
             {
-                auto& record = m_records[index];
-                void* payload = m_storage.data() + record.Offset;
-                record.Apply(payload, world);
-                record.Destroy(payload);
+                throw std::logic_error("Commands::Flush cannot be called reentrantly.");
             }
+
+            m_flushing = true;
+            NGIN::UIntSize index = 0;
+            try
+            {
+                for (; index < m_records.Size(); ++index)
+                {
+                    auto& record = m_records[index];
+                    record.Apply(record.Payload, world, *this);
+                    DestroyRecord(record);
+                }
+            }
+            catch (...)
+            {
+                for (; index < m_records.Size(); ++index)
+                {
+                    DestroyRecord(m_records[index]);
+                }
+                m_records.Clear();
+                InvalidateDeferredEntities();
+                m_flushing = false;
+                throw;
+            }
+
             m_records.Clear();
-            m_storage.Clear();
+            InvalidateDeferredEntities();
+            m_flushing = false;
         }
 
-        [[nodiscard]] NGIN::UIntSize Size() const noexcept { return m_records.Size(); }
+        [[nodiscard]] NGIN::UIntSize Size() const noexcept
+        {
+            return m_records.Size();
+        }
 
     private:
-        using ApplyFn   = void (*)(void* payload, World& world);
+        struct EntityTarget
+        {
+            EntityId       Live {};
+            DeferredEntity Deferred {};
+            bool           IsDeferred {false};
+        };
+
+        using ApplyFn = void (*)(void* payload, World& world, Commands& commands);
         using DestroyFn = void (*)(void* payload) noexcept;
 
         struct Record
         {
-            NGIN::UIntSize Offset {0};
+            void*          Payload {nullptr};
+            NGIN::UIntSize Size {0};
+            NGIN::UIntSize Alignment {1};
             ApplyFn        Apply {nullptr};
             DestroyFn      Destroy {nullptr};
         };
@@ -103,61 +206,60 @@ namespace NGIN::ECS
         template<typename... Cs>
         struct SpawnOperation
         {
-            explicit SpawnOperation(Cs&&... components)
-                : Components(std::forward<Cs>(components)...)
+            template<typename... Args>
+            SpawnOperation(NGIN::UIntSize deferredIndex, Args&&... components)
+                : DeferredIndex(deferredIndex),
+                  Components(std::forward<Args>(components)...)
             {
             }
 
+            NGIN::UIntSize DeferredIndex {0};
             std::tuple<Cs...> Components;
         };
 
         struct DespawnOperation
         {
-            explicit DespawnOperation(EntityId entityId)
-                : Entity(entityId)
+            explicit DespawnOperation(EntityTarget entity)
+                : Entity(entity)
             {
             }
 
-            EntityId Entity {NullEntityId};
+            EntityTarget Entity {};
         };
 
         template<typename T, typename U>
         struct AddOperation
         {
-            AddOperation(EntityId entityId, U&& value)
-                : Entity(entityId), Value(std::forward<U>(value))
+            AddOperation(EntityTarget entity, U&& value)
+                : Entity(entity), Value(std::forward<U>(value))
             {
             }
 
-            EntityId Entity {NullEntityId};
-            U        Value;
+            EntityTarget Entity {};
+            U            Value;
         };
 
         template<typename T>
         struct RemoveOperation
         {
-            explicit RemoveOperation(EntityId entityId)
-                : Entity(entityId)
+            explicit RemoveOperation(EntityTarget entity)
+                : Entity(entity)
             {
             }
 
-            EntityId Entity {NullEntityId};
+            EntityTarget Entity {};
         };
 
         template<typename T, typename U>
         struct SetOperation
         {
-            SetOperation(EntityId entityId, U&& value)
-                : Entity(entityId), Value(std::forward<U>(value))
+            SetOperation(EntityTarget entity, U&& value)
+                : Entity(entity), Value(std::forward<U>(value))
             {
             }
 
-            EntityId Entity {NullEntityId};
-            U        Value;
-        };
-
-        struct ClearWorldOperation
-        {
+            EntityTarget Entity {};
+            U            Value;
         };
 
         template<typename Operation>
@@ -172,93 +274,202 @@ namespace NGIN::ECS
         template<typename Operation, typename... Args>
         void StoreOperation(Args&&... args)
         {
-            const auto offset = Allocate(sizeof(Operation), alignof(Operation));
-            void* payload = m_storage.data() + offset;
-            ::new (payload) Operation(std::forward<Args>(args)...);
+            if (m_flushing || m_clearing)
+            {
+                throw std::logic_error("Commands cannot record operations while flushing or clearing.");
+            }
 
-            Record record {};
-            record.Offset = offset;
-            record.Apply = &OperationInvoker<Operation>::Apply;
-            record.Destroy = &DestroyPayload<Operation>;
-            m_records.EmplaceBack(record);
+            void* payload = m_allocator.Allocate(sizeof(Operation), alignof(Operation));
+            if (!payload)
+            {
+                throw std::bad_alloc();
+            }
+
+            try
+            {
+                ::new (payload) Operation(std::forward<Args>(args)...);
+            }
+            catch (...)
+            {
+                m_allocator.Deallocate(payload, sizeof(Operation), alignof(Operation));
+                throw;
+            }
+
+            Record record {
+                .Payload = payload,
+                .Size = sizeof(Operation),
+                .Alignment = alignof(Operation),
+                .Apply = &OperationInvoker<Operation>::Apply,
+                .Destroy = &DestroyPayload<Operation>,
+            };
+
+            try
+            {
+                m_records.EmplaceBack(record);
+            }
+            catch (...)
+            {
+                DestroyRecord(record);
+                throw;
+            }
         }
 
-        [[nodiscard]] NGIN::UIntSize Allocate(NGIN::UIntSize size, NGIN::UIntSize alignment)
+        template<typename T, typename U>
+        void StoreAdd(EntityTarget entity, U&& value)
         {
-            NGIN::UIntSize offset = m_storage.Size();
-            const auto mask = alignment - 1;
-            if (alignment > 1 && (offset & mask) != 0)
-            {
-                offset += alignment - (offset & mask);
-            }
-            while (m_storage.Size() < offset + size)
-            {
-                m_storage.EmplaceBack(std::byte {});
-            }
-            return offset;
+            using Value = std::decay_t<U>;
+            static_assert(std::is_same_v<std::remove_cvref_t<T>, Value>,
+                          "Commands::Add requires the value type to match the component type.");
+            StoreOperation<AddOperation<std::remove_cvref_t<T>, Value>>(
+                entity,
+                std::forward<U>(value));
         }
 
-    private:
-        NGIN::Containers::Vector<Record>      m_records;
-        NGIN::Containers::Vector<std::byte>   m_storage;
+        template<typename T, typename U>
+        void StoreSet(EntityTarget entity, U&& value)
+        {
+            using Value = std::decay_t<U>;
+            static_assert(std::is_same_v<std::remove_cvref_t<T>, Value>,
+                          "Commands::Set requires the value type to match the component type.");
+            StoreOperation<SetOperation<std::remove_cvref_t<T>, Value>>(
+                entity,
+                std::forward<U>(value));
+        }
+
+        static EntityTarget MakeTarget(EntityId entity) noexcept
+        {
+            return EntityTarget {
+                .Live = entity,
+                .Deferred = {},
+                .IsDeferred = false,
+            };
+        }
+
+        EntityTarget MakeTarget(DeferredEntity entity) const
+        {
+            ValidateDeferredEntity(entity);
+            return EntityTarget {
+                .Live = {},
+                .Deferred = entity,
+                .IsDeferred = true,
+            };
+        }
+
+        void ValidateDeferredEntity(DeferredEntity entity) const
+        {
+            if (entity.m_owner != this ||
+                entity.m_generation != m_generation ||
+                entity.m_index >= m_deferredEntities.Size())
+            {
+                throw std::invalid_argument(
+                    "DeferredEntity does not belong to the active Commands buffer.");
+            }
+        }
+
+        [[nodiscard]] EntityId Resolve(EntityTarget target) const
+        {
+            if (!target.IsDeferred)
+            {
+                return target.Live;
+            }
+            ValidateDeferredEntity(target.Deferred);
+            const auto resolved = m_deferredEntities[target.Deferred.m_index];
+            if (IsNull(resolved))
+            {
+                throw std::logic_error(
+                    "DeferredEntity was targeted before its spawn operation completed.");
+            }
+            return resolved;
+        }
+
+        void DestroyRecord(Record& record) noexcept
+        {
+            if (!record.Payload)
+            {
+                return;
+            }
+            record.Destroy(record.Payload);
+            m_allocator.Deallocate(record.Payload, record.Size, record.Alignment);
+            record.Payload = nullptr;
+        }
+
+        void InvalidateDeferredEntities() noexcept
+        {
+            m_deferredEntities.Clear();
+            if (m_generation == (std::numeric_limits<NGIN::UInt64>::max)())
+            {
+                m_generation = 1;
+            }
+            else
+            {
+                ++m_generation;
+            }
+        }
+
+        NGIN::Memory::SystemAllocator        m_allocator {};
+        NGIN::Containers::Vector<Record>     m_records;
+        NGIN::Containers::Vector<EntityId>   m_deferredEntities;
+        NGIN::UInt64                         m_generation {1};
+        bool                                 m_flushing {false};
+        bool                                 m_clearing {false};
     };
 
     template<typename... Cs>
     struct Commands::OperationInvoker<Commands::SpawnOperation<Cs...>>
     {
-        static void Apply(void* payload, World& world)
+        static void Apply(void* payload, World& world, Commands& commands)
         {
             auto& operation = *static_cast<Commands::SpawnOperation<Cs...>*>(payload);
-            std::apply([&](auto&... components) {
-                (void)world.Spawn(std::move(components)...);
+            const auto entity = std::apply([&](auto&... components) {
+                return world.Spawn(std::move(components)...);
             }, operation.Components);
+            commands.m_deferredEntities[operation.DeferredIndex] = entity;
         }
     };
 
     template<>
     struct Commands::OperationInvoker<Commands::DespawnOperation>
     {
-        static void Apply(void* payload, World& world)
+        static void Apply(void* payload, World& world, Commands& commands)
         {
-            world.Despawn(static_cast<Commands::DespawnOperation*>(payload)->Entity);
+            const auto target =
+                static_cast<Commands::DespawnOperation*>(payload)->Entity;
+            world.Despawn(commands.Resolve(target));
         }
     };
 
     template<typename T, typename U>
     struct Commands::OperationInvoker<Commands::AddOperation<T, U>>
     {
-        static void Apply(void* payload, World& world)
+        static void Apply(void* payload, World& world, Commands& commands)
         {
             auto& operation = *static_cast<Commands::AddOperation<T, U>*>(payload);
-            world.template Add<T>(operation.Entity, std::move(operation.Value));
+            world.template Add<T>(
+                commands.Resolve(operation.Entity),
+                std::move(operation.Value));
         }
     };
 
     template<typename T>
     struct Commands::OperationInvoker<Commands::RemoveOperation<T>>
     {
-        static void Apply(void* payload, World& world)
+        static void Apply(void* payload, World& world, Commands& commands)
         {
-            (void)world.template Remove<T>(static_cast<Commands::RemoveOperation<T>*>(payload)->Entity);
+            const auto target =
+                static_cast<Commands::RemoveOperation<T>*>(payload)->Entity;
+            (void)world.template Remove<T>(commands.Resolve(target));
         }
     };
 
     template<typename T, typename U>
     struct Commands::OperationInvoker<Commands::SetOperation<T, U>>
     {
-        static void Apply(void* payload, World& world)
+        static void Apply(void* payload, World& world, Commands& commands)
         {
             auto& operation = *static_cast<Commands::SetOperation<T, U>*>(payload);
-            world.template Set<T>(operation.Entity, std::move(operation.Value));
-        }
-    };
-
-    template<>
-    struct Commands::OperationInvoker<Commands::ClearWorldOperation>
-    {
-        static void Apply(void*, World& world)
-        {
-            world.Clear();
+            world.template Set<T>(
+                commands.Resolve(operation.Entity),
+                std::move(operation.Value));
         }
     };
 }

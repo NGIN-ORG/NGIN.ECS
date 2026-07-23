@@ -1,7 +1,9 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
-find_dependency(NGINBase)
+find_dependency(NGINBase 0.1 CONFIG)
 
 include("${CMAKE_CURRENT_LIST_DIR}/NGINECSTargets.cmake")
+
+check_required_components(NGINECS)
 

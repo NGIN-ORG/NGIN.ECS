@@ -1,22 +1,45 @@
 /// @file BasicTests.cpp
-/// @brief Basic smoke tests for NGIN.ECS skeleton.
+/// @brief Umbrella-header and core API smoke coverage.
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <NGIN/ECS/ECS.hpp>
 
-TEST_CASE("Library name", "[ECS][Basic]")
+#include <type_traits>
+
+namespace
 {
-    CHECK(NGIN::ECS::LibraryName() == std::string_view{"NGIN.ECS"});
+    struct Position
+    {
+        int Value {0};
+    };
 }
 
-TEST_CASE("ParseInt accepts valid integers", "[ECS][Basic]")
-{
-    CHECK(NGIN::ECS::ParseInt("-7") == -7);
-}
+static_assert(std::is_same_v<
+              decltype(std::declval<
+                  const NGIN::ECS::RowView<NGIN::ECS::Read<Position>>&>()
+                           .Get<Position>()),
+              const Position&>);
+static_assert(std::is_same_v<
+              decltype(std::declval<
+                  const NGIN::ECS::RowView<NGIN::ECS::Write<Position>>&>()
+                           .Get<Position>()),
+              Position&>);
+static_assert(!NGIN::ECS::detail::QueryTermsValidV<
+              NGIN::ECS::Read<Position>,
+              NGIN::ECS::Write<Position>>);
 
-TEST_CASE("ParseInt rejects invalid integers", "[ECS][Basic]")
+TEST_CASE("Umbrella header exposes the ECS", "[ECS][Basic]")
 {
-    CHECK_THROWS_AS((void)NGIN::ECS::ParseInt("oops"), std::invalid_argument);
-}
+    NGIN::ECS::World world;
+    const auto entity = world.Spawn(Position {7});
 
+    NGIN::ECS::Query<NGIN::ECS::Read<Position>> query {world};
+    int observed = 0;
+    query.ForEach([&](auto row) {
+        observed = row.template Get<Position>().Value;
+        CHECK(row.Entity() == entity);
+    });
+
+    CHECK(observed == 7);
+}

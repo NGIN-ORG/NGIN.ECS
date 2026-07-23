@@ -8,8 +8,53 @@
 #include <NGIN/ECS/Query.hpp>
 
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
+
+namespace LifecycleTestTypes
+{
+    struct BitwiseOwner
+    {
+        static inline int Alive = 0;
+
+        explicit BitwiseOwner(int value)
+            : Value(new int(value))
+        {
+            ++Alive;
+        }
+
+        BitwiseOwner(BitwiseOwner&& other) noexcept(false)
+            : Value(std::exchange(other.Value, nullptr))
+        {
+        }
+
+        BitwiseOwner(const BitwiseOwner&) = delete;
+        BitwiseOwner& operator=(const BitwiseOwner&) = delete;
+        BitwiseOwner& operator=(BitwiseOwner&&) = delete;
+
+        ~BitwiseOwner() noexcept
+        {
+            if (Value)
+            {
+                delete Value;
+                --Alive;
+            }
+        }
+
+        int* Value {nullptr};
+    };
+}
+
+namespace NGIN::Meta
+{
+    template<>
+    struct TypeTraits<LifecycleTestTypes::BitwiseOwner>
+    {
+        static constexpr bool IsBitwiseRelocatable() noexcept { return true; }
+    };
+}
 
 namespace
 {
@@ -49,6 +94,70 @@ namespace
 
         std::unique_ptr<int> Value;
     };
+
+    struct CopyOnly
+    {
+        explicit CopyOnly(int value)
+            : Value(value)
+        {
+        }
+
+        CopyOnly(const CopyOnly&) noexcept = default;
+        CopyOnly& operator=(const CopyOnly&) noexcept = default;
+        CopyOnly(CopyOnly&&) = delete;
+        CopyOnly& operator=(CopyOnly&&) = delete;
+
+        int Value {0};
+    };
+
+    struct ThrowingCopy
+    {
+        static inline bool Throw = false;
+
+        explicit ThrowingCopy(int value)
+            : Value(value)
+        {
+        }
+
+        ThrowingCopy(const ThrowingCopy& other)
+            : Value(other.Value)
+        {
+            if (Throw)
+            {
+                throw std::runtime_error("copy failed");
+            }
+        }
+
+        ThrowingCopy(ThrowingCopy&&) noexcept = default;
+        ThrowingCopy& operator=(ThrowingCopy&&) noexcept = default;
+
+        int Value {0};
+    };
+
+    struct ThrowingMoveSafeCopy
+    {
+        static inline int Copies = 0;
+        static inline int Moves = 0;
+
+        explicit ThrowingMoveSafeCopy(int value)
+            : Value(value)
+        {
+        }
+
+        ThrowingMoveSafeCopy(const ThrowingMoveSafeCopy& other) noexcept
+            : Value(other.Value)
+        {
+            ++Copies;
+        }
+
+        ThrowingMoveSafeCopy(ThrowingMoveSafeCopy&&)
+        {
+            ++Moves;
+            throw std::runtime_error("move should not be selected");
+        }
+
+        int Value {0};
+    };
 }
 
 TEST_CASE("Non-trivial components survive migration and clear", "[ECS][Lifecycle]")
@@ -73,9 +182,8 @@ TEST_CASE("Non-trivial components survive migration and clear", "[ECS][Lifecycle
         world.Set<std::string>(entity, std::string{"beta"});
         CHECK(world.Get<std::string>(entity) == std::string{"beta"});
 
-        auto& values = world.GetMut<std::vector<int>>(entity);
+        auto& values = world.GetMutable<std::vector<int>>(entity);
         values.push_back(4);
-        world.MarkChanged<std::vector<int>>(entity);
 
         NGIN::ECS::Commands commands;
         commands.Spawn(std::string{"gamma"}, std::vector<int>{9}, MoveOnly{11});
@@ -83,10 +191,10 @@ TEST_CASE("Non-trivial components survive migration and clear", "[ECS][Lifecycle
 
         NGIN::UIntSize rows = 0;
         NGIN::ECS::Query<NGIN::ECS::Read<std::string>, NGIN::ECS::Read<MoveOnly>> query {world};
-        query.ForEach([&](const NGIN::ECS::RowView& row) {
+        query.ForEach([&](auto row) {
           ++rows;
-          CHECK(row.Read<std::string>().size() >= std::size_t {4});
-          CHECK(row.Read<MoveOnly>().Value != nullptr);
+          CHECK(row.template Get<std::string>().size() >= std::size_t {4});
+          CHECK(row.template Get<MoveOnly>().Value != nullptr);
         });
         CHECK(rows == 2U);
 
@@ -95,4 +203,103 @@ TEST_CASE("Non-trivial components survive migration and clear", "[ECS][Lifecycle
     }
 
     CHECK(MoveOnly::Alive == 0);
+}
+
+TEST_CASE("Copy-only components can spawn and migrate", "[ECS][Lifecycle]")
+{
+    NGIN::ECS::World world;
+    CopyOnly value {7};
+    const auto entity = world.Spawn(value);
+
+    world.Add<Tag>(entity, Tag {});
+    CHECK(world.Get<CopyOnly>(entity).Value == 7);
+    CHECK(world.Remove<Tag>(entity));
+    CHECK(world.Get<CopyOnly>(entity).Value == 7);
+}
+
+TEST_CASE("Failed spawn and replacement leave the world valid", "[ECS][Lifecycle]")
+{
+    NGIN::ECS::World world;
+    ThrowingCopy source {11};
+
+    ThrowingCopy::Throw = true;
+    CHECK_THROWS_AS((void)world.Spawn(source), std::runtime_error);
+    CHECK(world.AliveCount() == 0U);
+
+    ThrowingCopy::Throw = false;
+    const auto entity = world.Spawn(ThrowingCopy {3});
+    CHECK(world.Get<ThrowingCopy>(entity).Value == 3);
+
+    ThrowingCopy replacement {9};
+    ThrowingCopy::Throw = true;
+    CHECK_THROWS_AS(
+        world.Set<ThrowingCopy>(entity, replacement),
+        std::runtime_error);
+    CHECK(world.Get<ThrowingCopy>(entity).Value == 3);
+
+    ThrowingCopy::Throw = false;
+}
+
+TEST_CASE("Failed migration does not consume existing move-only components",
+          "[ECS][Lifecycle]")
+{
+    CHECK(MoveOnly::Alive == 0);
+
+    {
+        NGIN::ECS::World world;
+        const auto entity = world.Spawn(MoveOnly {17});
+        ThrowingCopy added {9};
+
+        ThrowingCopy::Throw = true;
+        CHECK_THROWS_AS(world.Add<ThrowingCopy>(entity, added), std::runtime_error);
+        ThrowingCopy::Throw = false;
+
+        REQUIRE(world.IsAlive(entity));
+        CHECK_FALSE(world.Has<ThrowingCopy>(entity));
+        REQUIRE(world.Get<MoveOnly>(entity).Value != nullptr);
+        CHECK(*world.Get<MoveOnly>(entity).Value == 17);
+    }
+
+    CHECK(MoveOnly::Alive == 0);
+}
+
+TEST_CASE("Explicit bitwise relocation abandons source storage exactly once",
+          "[ECS][Lifecycle]")
+{
+    using LifecycleTestTypes::BitwiseOwner;
+    CHECK(BitwiseOwner::Alive == 0);
+
+    {
+        NGIN::ECS::World world;
+        const auto entity = world.Spawn(BitwiseOwner {23});
+
+        world.Add<Tag>(entity, Tag {});
+        REQUIRE(world.Get<BitwiseOwner>(entity).Value != nullptr);
+        CHECK(*world.Get<BitwiseOwner>(entity).Value == 23);
+
+        CHECK(world.Remove<Tag>(entity));
+        REQUIRE(world.Get<BitwiseOwner>(entity).Value != nullptr);
+        CHECK(*world.Get<BitwiseOwner>(entity).Value == 23);
+    }
+
+    CHECK(BitwiseOwner::Alive == 0);
+}
+
+TEST_CASE("Payload construction prefers safe copy over throwing move",
+          "[ECS][Lifecycle]")
+{
+    ThrowingMoveSafeCopy::Copies = 0;
+    ThrowingMoveSafeCopy::Moves = 0;
+
+    NGIN::ECS::World world;
+    const auto entity = world.Spawn(ThrowingMoveSafeCopy {7});
+    CHECK(world.Get<ThrowingMoveSafeCopy>(entity).Value == 7);
+    CHECK(ThrowingMoveSafeCopy::Copies == 1);
+    CHECK(ThrowingMoveSafeCopy::Moves == 0);
+
+    NGIN::ECS::Commands commands;
+    const ThrowingMoveSafeCopy value {11};
+    (void)commands.Spawn(value);
+    commands.Flush(world);
+    CHECK(ThrowingMoveSafeCopy::Moves == 0);
 }

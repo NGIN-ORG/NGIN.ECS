@@ -1,127 +1,48 @@
 # Storage Model
 
-This guide explains how `NGIN.ECS` stores data and why the public APIs behave the way they do.
+`NGIN.ECS` groups entities by component signature. Each signature owns one or
+more fixed-capacity chunks, and each non-tag component has a separate
+structure-of-arrays column.
 
-## Archetypes
+For an archetype containing `Position`, `Velocity`, and `Player`, storage is
+conceptually:
 
-An archetype is a storage group for one exact component signature.
-
-Examples:
-
-- `{Transform, Velocity}`
-- `{Transform, Velocity, PlayerTag}`
-- `{Transform}`
-
-If two entities have the same component set, they live in the same archetype.
-
-If you add or remove a component, the entity migrates to a different archetype.
-
-## Chunks
-
-Each archetype owns one or more chunks.
-
-A chunk stores:
-
-- entity ids for each row
-- one column per component
-- one added-tick column per component
-- one changed-tick column per component
-
-This keeps rows dense and iteration predictable.
-
-## Entity Location Table
-
-The world keeps a slot table keyed by entity index.
-
-Each live slot tracks:
-
-- current generation
-- alive flag
-- archetype index
-- chunk index
-- row index
-
-That is what makes these operations cheap and correct:
-
-- `TryGet<T>(entity)`
-- `Get<T>(entity)`
-- `Despawn(entity)`
-- swap-remove updates after row movement
-
-## Immediate Despawn
-
-When you call:
-
-```cpp
-world.Despawn(entity);
+```text
+entities:          E0 E1 E2 ...
+Position:          P0 P1 P2 ...
+Velocity:          V0 V1 V2 ...
+Player data:       <none; empty tag>
+added ticks:       one column per component
+changed ticks:     one column per component
 ```
 
-the row is removed immediately.
+The default target is 64 KiB of row/component/tick capacity per chunk.
+An oversized row receives capacity one. Empty tags allocate only tick columns.
+Chunk size and allocator customization are not public 0.2.x features.
 
-Internally:
+## Transitions
 
-1. the row is destroyed
-2. the last row in the chunk may move into its place
-3. the moved entity’s location table entry is updated
-4. the entity allocator bumps generation and recycles the index
+Spawn constructs a complete destination row before publishing its entity
+location. Add/remove migration constructs the complete destination before
+removing the source. Existing ticks are copied to the destination; a newly
+added component receives the current added tick.
 
-## Swap-Remove Behavior
+Despawn and source removal use swap removal. If the last row moves into the
+removed slot, every component and tick column moves together and the entity
+location is updated. Empty chunks are removed, and moving a chunk updates all
+affected locations.
 
-Storage is dense, so row order is not stable.
+Supported relocation is non-throwing. Potentially throwing source moves are
+avoided when a copy is available, and unsupported component contracts are
+compile-time errors. Destination construction failures roll back completed
+columns and leave the source row valid.
 
-Do not rely on:
+## Invalidation
 
-- chunk-local row indices staying fixed
-- iteration order remaining the same after structural changes
+Spawn, despawn, add, remove, and clear can invalidate all stored component
+pointers, references, and views. `Set` and in-place writes do not structurally
+relocate the row.
 
-Do rely on:
-
-- `EntityId` stability while the entity is alive
-- direct access through `World`
-- row visibility being correct after structural changes
-
-## Component Lifecycle
-
-Each component type is described by `ComponentInfo`, which includes:
-
-- size
-- alignment
-- empty/tag flag
-- bitwise-relocatable flag
-- copy construct hook
-- move construct hook
-- relocate construct hook
-- destroy hook
-
-This is why ECS storage can safely host:
-
-- trivial structs
-- `std::string`
-- `std::vector<T>`
-- move-only wrapper types
-
-## Tags
-
-Empty component types are treated as tags.
-
-They still participate in:
-
-- archetype signatures
-- `Has<T>()`
-- `With<T>` / `Without<T>`
-- `Added<T>`
-
-They do not allocate a normal data column.
-
-## Why Writes Are Explicitly Marked
-
-The storage layer tracks actual component ticks, not just “this chunk was visited by a write query”.
-
-That is why dirty marking is explicit:
-
-- `world.Set<T>(...)`
-- `world.MarkChanged<T>(...)`
-- `row.MarkChanged<T>()`
-- `chunk.MarkChanged<T>(...)`
-
-This avoids false positives where touching one row makes the whole chunk appear changed.
+Storage classes under `NGIN/ECS/Detail` are implementation details. They may be
+installed because public templates depend on them, but users must not construct
+or mutate chunks/archetypes directly.

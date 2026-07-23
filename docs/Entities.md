@@ -1,194 +1,76 @@
-# Entities And World
+# Entities And World Lifecycle
 
-This guide covers the basic ownership and direct-access model in `NGIN.ECS`.
+`World` owns entities, component storage, ticks, and type metadata. It is
+non-copyable and non-movable.
 
-## `EntityId`
+## EntityId
 
-`EntityId` is a 64-bit generational handle.
-
-Layout:
-
-- high 16 bits: generation
-- low 48 bits: entity index
-
-Helpers in `Entity.hpp`:
-
-- `GetEntityIndex(id)`
-- `GetEntityGeneration(id)`
-- `MakeEntityId(index, generation)`
-- `IsNull(id)`
-- `NullEntityId`
-
-Why generations matter:
-
-- stale ids are rejected after despawn
-- reused indices get a higher generation
-- clearing the world invalidates old ids before indices are reused
-
-## `World`
-
-`World` is the main API surface. It owns archetypes, chunks, and entity-location metadata.
-
-It is intentionally non-copyable and non-movable.
-
-### Lifecycle And Frame State
-
-- `CurrentEpoch()`
-- `PreviousEpoch()`
-- `NextEpoch()`
-- `AliveCount()`
-- `Clear()`
-
-`NextEpoch()` advances the world tick used by change detection.
-
-## Spawning Entities
-
-### Empty entity
+`EntityId` is a small, trivially copyable generational handle:
 
 ```cpp
-NGIN::ECS::EntityId e = world.Spawn();
-```
-
-### Entity with components
-
-```cpp
-auto e = world.Spawn(
-    Transform{0, 0, 0},
-    Velocity{1, 0, 0}
-);
-```
-
-The component set determines which archetype the row is stored in.
-
-## Despawning
-
-```cpp
-world.Despawn(e);
-```
-
-Important behavior:
-
-- removal is immediate
-- the row disappears from future queries right away
-- storage uses swap-remove internally, so another entity may move into the freed row
-- stale handles fail `IsAlive(...)`
-
-## Liveness
-
-```cpp
-if (world.IsAlive(e))
+NGIN::ECS::EntityId entity = world.Spawn();
+if (entity && world.IsAlive(entity))
 {
-    // safe to use direct world APIs
+    // The handle is live in this world.
 }
 ```
 
-## Reading Components Directly
+Default construction yields `NullEntityId`. Equality, ordering, and
+`std::hash<EntityId>` are supported. There is no implicit integer conversion.
 
-### Non-throwing access
+`GetEntityIndex`, `GetEntityGeneration`, and `PackedValue` are diagnostic
+helpers. Packed layout is implementation-defined and must not be persisted.
+Generation exhaustion retires a slot instead of wrapping.
 
-- `TryGet<T>(entity) -> const T*`
-- `TryGetMut<T>(entity) -> T*`
-- `Has<T>(entity) -> bool`
+Handles are world-scoped. The packed value does not encode world ownership, so
+cross-world misuse is invalid even when a coincidentally equal slot is live.
 
-```cpp
-if (const auto* velocity = world.TryGet<Velocity>(e))
-{
-    // use *velocity
-}
-```
-
-### Throwing access
-
-- `Get<T>(entity) -> const T&`
-- `GetMut<T>(entity) -> T&`
-
-Use these when missing components are a bug, not a normal condition.
-
-## Structural Changes
-
-### Add a component
+## Structural Operations
 
 ```cpp
-world.Add<Velocity>(e, Velocity{1, 0, 0});
+const auto entity = world.Spawn(Position {}, Velocity {});
+world.Add<Health>(entity, Health {100});
+const bool removed = world.Remove<Velocity>(entity);
+world.Despawn(entity);
+world.Clear();
 ```
 
-This migrates the entity to a different archetype.
+- `Spawn` returns a live handle after its complete row is constructed.
+- `Despawn` is a no-op for a stale handle.
+- `Add` throws if the entity is stale or the component already exists.
+- `Remove` throws for a stale entity and returns `false` if the component is
+  absent.
+- `Clear` destroys all rows and invalidates every existing handle.
 
-### Remove a component
+Structural operations can relocate storage and are rejected during query
+iteration. Systems and callbacks use `Commands`.
+
+## Component Access
 
 ```cpp
-bool removed = world.Remove<Velocity>(e);
+const Position* optional = world.TryGet<Position>(entity);
+const Position& required = world.Get<Position>(entity);
+
+Position* optionalWrite = world.TryGetMutable<Position>(entity);
+Position& requiredWrite = world.GetMutable<Position>(entity);
+
+world.Set<Position>(entity, Position {1.0f, 2.0f});
 ```
 
-Returns `false` if the component was not present.
+Mutable acquisition and `Set` mark the component changed. `MarkChanged<T>` is
+available for interior mutation performed through another owner, but normal
+writes do not need it.
 
-### Replace a component value
+Tags support presence and const access but no mutable data access.
 
-```cpp
-world.Set<Velocity>(e, Velocity{2, 0, 0});
-```
+## Statistics
 
-This updates the stored value in place and marks the row changed for that component in the current epoch.
+`World::Stats()` returns:
 
-## Marking Changes Explicitly
+- live entity count;
+- archetype count;
+- chunk count;
+- estimated allocated chunk bytes.
 
-When you mutate a component through `GetMut<T>` or query row access, call:
-
-```cpp
-world.MarkChanged<Transform>(e);
-```
-
-or
-
-```cpp
-row.MarkChanged<Transform>();
-```
-
-`Write<T>` grants mutable access. It does not automatically set the changed tick.
-
-## Tag Components
-
-Empty types are supported:
-
-```cpp
-struct PlayerTag {};
-
-auto e = world.Spawn(PlayerTag{});
-bool hasTag = world.Has<PlayerTag>(e);
-```
-
-Tags participate in:
-
-- archetype selection
-- `With<T>` / `Without<T>` query filtering
-- `Added<T>` query filtering
-
-## Current Constraint
-
-`World::Add<T>` and `World::Set<T>` currently require the provided value type to match `T` exactly.
-
-Good:
-
-```cpp
-world.Set<Velocity>(e, Velocity{1, 0, 0});
-```
-
-Not documented as supported:
-
-```cpp
-world.Set<Velocity>(e, SomeVelocityLikeType{...});
-```
-
-## Typical Pattern
-
-Use direct world access when:
-
-- you are working with one specific entity
-- you need structural changes outside the scheduler
-- you are bridging ECS with non-ECS code
-
-Use queries when:
-
-- you are processing many entities at once
-- the operation is shaped by a component set
-- you want the scheduler to reason about access
+The byte count covers chunk entity/component/tick capacity. It is a diagnostic
+estimate, not a total process allocator measurement.
