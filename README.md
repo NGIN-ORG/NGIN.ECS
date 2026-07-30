@@ -96,6 +96,7 @@ Structural changes during iteration are recorded through `Commands`.
 - [Storage model](docs/Storage.md)
 - [API summary](docs/API.md)
 - [Prototype migration](docs/Migration.md)
+- [Regression and EnTT comparison benchmarks](benchmarks/README.md)
 
 ## Compatibility
 

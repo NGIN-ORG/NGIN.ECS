@@ -13,6 +13,11 @@ include(GNUInstallDirs)
 option(NGIN_ECS_BUILD_TESTS "Build NGIN.ECS tests" OFF)
 option(NGIN_ECS_BUILD_EXAMPLES "Build NGIN.ECS examples" OFF)
 option(NGIN_ECS_BUILD_BENCHMARKS "Build NGIN.ECS benchmarks" OFF)
+option(
+  NGIN_ECS_BUILD_COMPARISON_BENCHMARKS
+  "Build the opt-in NGIN.ECS versus EnTT comparison benchmark"
+  OFF
+)
 option(NGIN_ECS_STRICT_WARNINGS "Enable the repository warning level" ON)
 option(
   NGIN_ECS_ENFORCE_BENCHMARK_BASELINE
@@ -175,6 +180,6 @@ endif()
 #-------------------------------------------------------------------------------
 # Benchmarks
 #-------------------------------------------------------------------------------
-if(NGIN_ECS_BUILD_BENCHMARKS)
+if(NGIN_ECS_BUILD_BENCHMARKS OR NGIN_ECS_BUILD_COMPARISON_BENCHMARKS)
   add_subdirectory(benchmarks)
 endif()
