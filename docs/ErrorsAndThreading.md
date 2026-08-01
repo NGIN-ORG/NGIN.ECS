@@ -58,6 +58,12 @@ Use `MainThreadSystem` for caller-thread APIs such as many render or windowing
 backends. Use `ExclusiveSystem` when a task genuinely needs unrestricted world
 access.
 
+`ParallelExecutor` and `DeterministicParallelExecutor` keep their worker
+threads alive between runs. `IterationPolicy::ParallelChunks` may invoke the
+same `Each` callable concurrently on disjoint chunks. Do not use unsynchronized
+mutable captures. When one task fails, the pool drains every already-eligible
+task before the exception escapes.
+
 ## What Commits When Work Fails?
 
 NGIN.ECS does not roll a frame back.

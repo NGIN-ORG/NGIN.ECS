@@ -82,6 +82,12 @@ namespace NGIN::ECS
                 values.PopBack();
             }
 
+            return FromOrdered(std::move(values));
+        }
+
+        [[nodiscard]] static ArchetypeSignature FromOrdered(
+            NGIN::Containers::Vector<TypeId> values)
+        {
             NGIN::UInt64 hash = 1469598103934665603ULL;
             for (const auto typeId : values)
             {
@@ -102,7 +108,6 @@ namespace NGIN::ECS
     struct ComponentPayload
     {
         TypeId           id {0};
-        ComponentInfo    Info {};
         const void*      Data {nullptr};
         bool             MoveConstruct {false};
     };
@@ -328,6 +333,26 @@ namespace NGIN::ECS
             for (NGIN::UIntSize index = constructedColumns.Size(); index > 0; --index)
             {
                 DestroyElement(constructedColumns[index - 1], row);
+            }
+            if (m_entities.Size() > 0)
+            {
+                m_entities.PopBack();
+            }
+            if (m_count > 0)
+            {
+                --m_count;
+            }
+        }
+
+        void RollbackNewRowInOrder(
+            NGIN::UIntSize row,
+            const NGIN::Containers::Vector<NGIN::UIntSize>& columnOrder,
+            NGIN::UIntSize constructedCount) noexcept
+        {
+            while (constructedCount > 0)
+            {
+                --constructedCount;
+                DestroyElement(columnOrder[constructedCount], row);
             }
             if (m_entities.Size() > 0)
             {
@@ -610,6 +635,50 @@ namespace NGIN::ECS
             return capacity == 0 ? 1 : capacity;
         }
 
+        void ReserveRows(NGIN::UIntSize rowCapacity)
+        {
+            if (rowCapacity == 0)
+            {
+                return;
+            }
+            const auto chunkCapacity =
+                ComputeCapacityForChunkBytes(kDefaultChunkBytes);
+            const auto requiredChunks =
+                rowCapacity / chunkCapacity +
+                static_cast<NGIN::UIntSize>(rowCapacity % chunkCapacity != 0);
+            if (requiredChunks <= m_reservedChunkFloor)
+            {
+                return;
+            }
+
+            const auto previousSize = m_chunks.Size();
+            const auto previousFloor = m_reservedChunkFloor;
+            try
+            {
+                m_chunks.Reserve(requiredChunks);
+                while (m_chunks.Size() < requiredChunks)
+                {
+                    m_chunks.EmplaceBack(NGIN::Memory::MakeScoped<Chunk>(
+                        m_components,
+                        chunkCapacity));
+                }
+                m_reservedChunkFloor = requiredChunks;
+                if (m_nextChunkWithRoom >= m_chunks.Size())
+                {
+                    m_nextChunkWithRoom = 0;
+                }
+            }
+            catch (...)
+            {
+                while (m_chunks.Size() > previousSize)
+                {
+                    m_chunks.PopBack();
+                }
+                m_reservedChunkFloor = previousFloor;
+                throw;
+            }
+        }
+
         template<typename Initializer>
         [[nodiscard]] ArchetypeRowAddress EmplaceRow(EntityId entityId, Initializer&& initializer)
         {
@@ -638,29 +707,29 @@ namespace NGIN::ECS
             const NGIN::Containers::Vector<NGIN::UIntSize>& columnOrder,
             Initializer&& initializer)
         {
-            NGIN::Containers::Vector<NGIN::UIntSize> completedColumns;
-            completedColumns.Reserve(m_components.Size());
-
             auto [chunkIndex, chunk] = EnsureChunkWithRoom();
             const auto row = chunk->BeginRow(entityId);
 
+            NGIN::UIntSize completedColumns = 0;
             try
             {
-                for (NGIN::UIntSize orderIndex = 0; orderIndex < columnOrder.Size(); ++orderIndex)
+                for (; completedColumns < columnOrder.Size(); ++completedColumns)
                 {
-                    const auto columnIndex = columnOrder[orderIndex];
+                    const auto columnIndex = columnOrder[completedColumns];
                     initializer(
                         *chunk,
                         chunkIndex,
                         row,
                         columnIndex,
                         m_components[columnIndex]);
-                    completedColumns.EmplaceBack(columnIndex);
                 }
             }
             catch (...)
             {
-                chunk->RollbackNewRow(row, completedColumns);
+                chunk->RollbackNewRowInOrder(
+                    row,
+                    columnOrder,
+                    completedColumns);
                 throw;
             }
 
@@ -713,37 +782,59 @@ namespace NGIN::ECS
 
             if (chunk->Count() == 0)
             {
-                const auto lastChunkIndex = m_chunks.Size() - 1;
-                if (chunkIndex != lastChunkIndex)
+                if (m_chunks.Size() > m_reservedChunkFloor &&
+                    m_chunks.Size() > 1)
                 {
-                    m_chunks[chunkIndex] = std::move(m_chunks[lastChunkIndex]);
-                    auto* movedChunk = m_chunks[chunkIndex].Get();
-                    for (NGIN::UIntSize row = 0; row < movedChunk->Count(); ++row)
+                    const auto lastChunkIndex = m_chunks.Size() - 1;
+                    if (chunkIndex != lastChunkIndex)
                     {
-                        relocatedEntityFn(movedChunk->EntityAt(row), chunkIndex, row);
+                        m_chunks[chunkIndex] = std::move(m_chunks[lastChunkIndex]);
+                        auto* movedChunk = m_chunks[chunkIndex].Get();
+                        for (NGIN::UIntSize row = 0; row < movedChunk->Count(); ++row)
+                        {
+                            relocatedEntityFn(movedChunk->EntityAt(row), chunkIndex, row);
+                        }
                     }
+                    m_chunks.PopBack();
                 }
-                m_chunks.PopBack();
+                else if (chunkIndex < m_nextChunkWithRoom)
+                {
+                    m_nextChunkWithRoom = chunkIndex;
+                }
+                if (m_nextChunkWithRoom >= m_chunks.Size())
+                {
+                    m_nextChunkWithRoom = 0;
+                }
             }
         }
 
         [[nodiscard]] std::pair<NGIN::UIntSize, Chunk*> EnsureChunkWithRoom()
         {
-            if (m_chunks.Size() == 0 || !m_chunks[m_chunks.Size() - 1]->HasRoom())
+            for (NGIN::UIntSize offset = 0; offset < m_chunks.Size(); ++offset)
             {
-                auto chunk = NGIN::Memory::MakeScoped<Chunk>(
-                    m_components,
-                    ComputeCapacityForChunkBytes(kDefaultChunkBytes)
-                );
-                m_chunks.EmplaceBack(std::move(chunk));
+                const auto index =
+                    (m_nextChunkWithRoom + offset) % m_chunks.Size();
+                if (m_chunks[index]->HasRoom())
+                {
+                    m_nextChunkWithRoom = index;
+                    return {index, m_chunks[index].Get()};
+                }
             }
-            return {m_chunks.Size() - 1, m_chunks[m_chunks.Size() - 1].Get()};
+
+            auto chunk = NGIN::Memory::MakeScoped<Chunk>(
+                m_components,
+                ComputeCapacityForChunkBytes(kDefaultChunkBytes));
+            m_chunks.EmplaceBack(std::move(chunk));
+            m_nextChunkWithRoom = m_chunks.Size() - 1;
+            return {m_nextChunkWithRoom, m_chunks[m_nextChunkWithRoom].Get()};
         }
 
     private:
         ArchetypeSignature                                      m_signature;
         NGIN::Containers::Vector<ComponentInfo>                 m_components;
         NGIN::Containers::Vector<NGIN::Memory::Scoped<Chunk>>   m_chunks;
+        NGIN::UIntSize                                          m_reservedChunkFloor {0};
+        NGIN::UIntSize                                          m_nextChunkWithRoom {0};
     };
 }
 

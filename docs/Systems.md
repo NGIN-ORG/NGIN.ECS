@@ -141,6 +141,35 @@ thread. `ExclusiveSystem` receives `ExclusiveWorld` and runs alone.
 Deterministic parallel execution stabilizes graph choices and command order; it
 does not make floating-point results identical across compilers or platforms.
 
+### Scale One `Each` Across Chunks
+
+Independent systems are only one source of parallel work. For a large dense
+loop, explicitly let one `Each` use several chunks at once:
+
+```cpp
+const SystemId integrate = update.Each(
+    "Integrate",
+    [](Position& position, const Velocity& velocity) {
+        position.X += velocity.X;
+        position.Y += velocity.Y;
+    });
+
+update.SetIterationPolicy(
+    integrate,
+    IterationPolicy::ParallelChunks,
+    4096); // use the serial path below this row count
+```
+
+`ParallelChunks` is available only for `Each`. The executor owns a persistent
+pool; `SimulationConfig::ParallelWorkerCount` is the number of background
+workers, while zero selects `hardware_concurrency - 1`. Small workloads fall
+back to the serial loop.
+
+The same callable object can run concurrently, so mutable captures must be
+thread-safe. Each worker writes separate chunks, but captured globals and
+external containers are still your responsibility. Structural commands and
+events are intentionally not parameters of `Each`.
+
 ## See What The Schedule Built
 
 ```cpp
@@ -152,7 +181,8 @@ const std::string dot = update.DiagnosticsDot();
 ```
 
 Diagnostics expose stages, inferred access, ordering reasons, conditions,
-timings, command counts, failures, and last successful change versions. JSON is
+command counts, failures, and last successful change versions. Per-run timings
+are populated when `RunContext::Diagnostics` is rolling or trace. JSON is
 versioned for tools; DOT can be rendered with Graphviz.
 
 For a fully manual loop, see [Manual execution](Simulation.md#manual-execution).

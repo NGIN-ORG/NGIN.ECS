@@ -6,6 +6,7 @@
 #include <NGIN/ECS/Query.hpp>
 #include <NGIN/ECS/Commands.hpp>
 #include <NGIN/ECS/SystemParameters.hpp>
+#include <NGIN/ECS/Diagnostics.hpp>
 #include <NGIN/Containers/Vector.hpp>
 #include <NGIN/Meta/FunctionTraits.hpp>
 
@@ -13,7 +14,6 @@
 #include <chrono>
 #include <compare>
 #include <functional>
-#include <future>
 #include <limits>
 #include <stdexcept>
 #include <sstream>
@@ -47,6 +47,7 @@ namespace NGIN::ECS
         bool          IsFixedStep {false};
         detail::ResourceStore* Resources {nullptr};
         detail::EventStore* Events {nullptr};
+        DiagnosticsMode Diagnostics {DiagnosticsMode::Disabled};
     };
 
     struct RunResult
@@ -63,6 +64,12 @@ namespace NGIN::ECS
         DeterministicParallel,
     };
 
+    enum class IterationPolicy
+    {
+        Serial,
+        ParallelChunks,
+    };
+
     class Schedule;
 
     class NGIN_ECS_API Executor
@@ -71,6 +78,7 @@ namespace NGIN::ECS
         virtual ~Executor() = default;
 
         [[nodiscard]] virtual ExecutionMode Mode() const noexcept = 0;
+        [[nodiscard]] virtual NGIN::UIntSize WorkerCount() const noexcept = 0;
         virtual RunResult Execute(
             Schedule& schedule,
             World& world,
@@ -85,6 +93,11 @@ namespace NGIN::ECS
             return ExecutionMode::Serial;
         }
 
+        [[nodiscard]] NGIN::UIntSize WorkerCount() const noexcept override
+        {
+            return 0;
+        }
+
         RunResult Execute(
             Schedule& schedule,
             World& world,
@@ -94,6 +107,16 @@ namespace NGIN::ECS
     class NGIN_ECS_API ParallelExecutor final : public Executor
     {
     public:
+        explicit ParallelExecutor(NGIN::UIntSize workerCount = 0)
+            : m_workers(workerCount)
+        {
+        }
+
+        [[nodiscard]] NGIN::UIntSize WorkerCount() const noexcept override
+        {
+            return m_workers.WorkerCount();
+        }
+
         [[nodiscard]] ExecutionMode Mode() const noexcept override
         {
             return ExecutionMode::Parallel;
@@ -103,11 +126,24 @@ namespace NGIN::ECS
             Schedule& schedule,
             World& world,
             const RunContext& context) override;
+
+    private:
+        detail::WorkerPool m_workers;
     };
 
     class NGIN_ECS_API DeterministicParallelExecutor final : public Executor
     {
     public:
+        explicit DeterministicParallelExecutor(NGIN::UIntSize workerCount = 0)
+            : m_workers(workerCount)
+        {
+        }
+
+        [[nodiscard]] NGIN::UIntSize WorkerCount() const noexcept override
+        {
+            return m_workers.WorkerCount();
+        }
+
         [[nodiscard]] ExecutionMode Mode() const noexcept override
         {
             return ExecutionMode::DeterministicParallel;
@@ -117,6 +153,9 @@ namespace NGIN::ECS
             Schedule& schedule,
             World& world,
             const RunContext& context) override;
+
+    private:
+        detail::WorkerPool m_workers;
     };
 
     class ExecutionError : public std::runtime_error
@@ -217,6 +256,16 @@ namespace NGIN::ECS
         World* m_world {nullptr};
     };
 
+    namespace detail
+    {
+        struct RuntimeQueryStats
+        {
+            std::atomic<NGIN::UIntSize> MatchedArchetypes {0};
+            std::atomic<NGIN::UIntSize> ChunksVisited {0};
+            std::atomic<NGIN::UIntSize> RowsVisited {0};
+        };
+    }
+
     struct SystemDescriptor
     {
         std::string                                      Name;
@@ -230,13 +279,23 @@ namespace NGIN::ECS
         bool                                             MainThread {false};
         bool                                             Structural {false};
         bool                                             ImmediateEventBarrier {false};
+        IterationPolicy                                  Iteration {
+            IterationPolicy::Serial};
+        NGIN::UIntSize                                   ParallelMinimumRows {4096};
         std::move_only_function<void(
             World&,
             Commands&,
             const RunContext&,
             NGIN::UInt64)>                               Run;
+        std::move_only_function<void(
+            World&,
+            const RunContext&,
+            NGIN::UInt64,
+            detail::WorkerPool&,
+            NGIN::UIntSize)>                             ParallelRun;
         NGIN::UInt64                                     LastSuccessfulChangeVersion {0};
         std::shared_ptr<detail::SystemState>              State;
+        std::shared_ptr<detail::RuntimeQueryStats>        QueryStats;
         std::move_only_function<bool(const RunContext&)>  Condition;
         ConditionResult                                  LastCondition {
             ConditionResult::NotEvaluated};
@@ -839,24 +898,66 @@ namespace NGIN::ECS
 
             SystemDescriptor descriptor {};
             descriptor.Name = std::string(name);
-            const auto metadata = BuildQueryMetadata<Terms...>();
+            const auto& metadata = StaticQueryMetadata<Terms...>();
             AppendUnique(descriptor.Reads, metadata.Reads);
             AppendUnique(descriptor.Writes, metadata.Writes);
+            auto fn = std::make_shared<Fn>(std::forward<Callable>(callable));
             auto plan = std::make_shared<QueryPlan<Terms...>>();
+            auto runtimeStats = std::make_shared<RuntimeQueryStats>();
+            descriptor.QueryStats = runtimeStats;
             descriptor.Run =
-                [fn = std::forward<Callable>(callable), plan = std::move(plan)](
+                [fn, plan, runtimeStats](
                     World& world,
                     Commands&,
                     const RunContext& context,
-                    NGIN::UInt64 sinceChangeVersion) mutable {
+                    NGIN::UInt64 sinceChangeVersion) {
                     Query<Terms...> query {world, sinceChangeVersion, plan};
                     query.ForEach([&](auto row) {
                         InvokeEach<Fn, Traits>(
-                            fn,
+                            *fn,
                             row,
                             context,
                             std::make_index_sequence<Traits::NUM_ARGS> {});
                     });
+                    const auto& stats = query.LastRunStats();
+                    runtimeStats->MatchedArchetypes.store(
+                        stats.MatchedArchetypes,
+                        std::memory_order_relaxed);
+                    runtimeStats->ChunksVisited.store(
+                        stats.ChunksVisited,
+                        std::memory_order_relaxed);
+                    runtimeStats->RowsVisited.store(
+                        stats.RowsVisited,
+                        std::memory_order_relaxed);
+                };
+            descriptor.ParallelRun =
+                [fn, plan, runtimeStats](
+                    World& world,
+                    const RunContext& context,
+                    NGIN::UInt64 sinceChangeVersion,
+                    WorkerPool& workers,
+                    NGIN::UIntSize minimumRows) {
+                    Query<Terms...> query {world, sinceChangeVersion, plan};
+                    query.ForEachParallel(
+                        workers,
+                        minimumRows,
+                        [&](auto row) {
+                            InvokeEach<Fn, Traits>(
+                                *fn,
+                                row,
+                                context,
+                                std::make_index_sequence<Traits::NUM_ARGS> {});
+                        });
+                    const auto& stats = query.LastRunStats();
+                    runtimeStats->MatchedArchetypes.store(
+                        stats.MatchedArchetypes,
+                        std::memory_order_relaxed);
+                    runtimeStats->ChunksVisited.store(
+                        stats.ChunksVisited,
+                        std::memory_order_relaxed);
+                    runtimeStats->RowsVisited.store(
+                        stats.RowsVisited,
+                        std::memory_order_relaxed);
                 };
             return descriptor;
         }
@@ -910,6 +1011,34 @@ namespace NGIN::ECS
                 name,
                 std::forward<Callable>(callable),
                 Terms {}));
+        }
+
+        void SetIterationPolicy(
+            SystemId system,
+            IterationPolicy policy,
+            NGIN::UIntSize minimumRows = 4096)
+        {
+            ValidateSystemId(system);
+            auto& descriptor = m_systems[system.Index()];
+            if (policy == IterationPolicy::ParallelChunks &&
+                !descriptor.ParallelRun)
+            {
+                throw std::invalid_argument(
+                    "ParallelChunks is supported only by Schedule::Each systems.");
+            }
+            if (minimumRows == 0)
+            {
+                throw std::invalid_argument(
+                    "Parallel chunk iteration requires a non-zero row threshold.");
+            }
+            descriptor.Iteration = policy;
+            descriptor.ParallelMinimumRows = minimumRows;
+        }
+
+        [[nodiscard]] IterationPolicy SystemIterationPolicy(SystemId system) const
+        {
+            ValidateSystemId(system);
+            return m_systems[system.Index()].Iteration;
         }
 
         template<typename Callable>
@@ -1200,6 +1329,72 @@ namespace NGIN::ECS
             return m_lastExecutionMode;
         }
 
+        [[nodiscard]] ScheduleProfile CaptureProfile(
+            NGIN::UIntSize workerCount = 0) const
+        {
+            RequireBuiltDiagnostics();
+            ScheduleProfile profile {};
+            profile.Name = m_diagnosticName;
+            profile.Executor = std::string(ExecutionModeName(m_lastExecutionMode));
+            profile.WorkerCount = workerCount;
+            profile.Stages.reserve(m_stages.size());
+            for (NGIN::UIntSize stageIndex = 0;
+                 stageIndex < m_stages.size();
+                 ++stageIndex)
+            {
+                StageProfile stageProfile {};
+                stageProfile.StageIndex = stageIndex;
+                stageProfile.Systems.reserve(m_stages[stageIndex].size());
+                for (const auto systemIndex : m_stages[stageIndex])
+                {
+                    const auto& system = m_systems[systemIndex];
+                    SystemProfile systemProfile {};
+                    systemProfile.Name = system.Name;
+                    systemProfile.SystemIndex = systemIndex;
+                    systemProfile.StageIndex = stageIndex;
+                    systemProfile.DurationNanoseconds =
+                        system.LastDurationNanoseconds;
+                    systemProfile.CommandsRecorded = system.LastCommandCount;
+                    systemProfile.Ran =
+                        system.LastCondition == ConditionResult::Passed;
+                    systemProfile.Failed = system.LastRunFailed;
+                    systemProfile.ParallelChunks =
+                        system.Iteration == IterationPolicy::ParallelChunks;
+                    systemProfile.Structural = system.Structural;
+                    systemProfile.MainThread = system.MainThread;
+                    systemProfile.Barrier = RequiresBarrier(system);
+                    if (system.QueryStats)
+                    {
+                        systemProfile.MatchedArchetypes =
+                            system.QueryStats->MatchedArchetypes.load(
+                                std::memory_order_relaxed);
+                        systemProfile.ChunksVisited =
+                            system.QueryStats->ChunksVisited.load(
+                                std::memory_order_relaxed);
+                        systemProfile.RowsVisited =
+                            system.QueryStats->RowsVisited.load(
+                                std::memory_order_relaxed);
+                    }
+                    profile.CommandsApplied += system.LastCommandCount;
+                    if (m_lastExecutionMode == ExecutionMode::Serial)
+                    {
+                        stageProfile.DurationNanoseconds +=
+                            system.LastDurationNanoseconds;
+                    }
+                    else
+                    {
+                        stageProfile.DurationNanoseconds = std::max(
+                            stageProfile.DurationNanoseconds,
+                            system.LastDurationNanoseconds);
+                    }
+                    stageProfile.Systems.push_back(std::move(systemProfile));
+                }
+                profile.DurationNanoseconds += stageProfile.DurationNanoseconds;
+                profile.Stages.push_back(std::move(stageProfile));
+            }
+            return profile;
+        }
+
         [[nodiscard]] NGIN::UInt64 SystemLastSuccessfulChangeVersion(
             SystemId id) const
         {
@@ -1229,7 +1424,11 @@ namespace NGIN::ECS
                     system.LastCondition = ConditionResult::Passed;
                     system.LastRunFailed = false;
                     const auto commandCountBefore = commands.Size();
-                    const auto started = std::chrono::steady_clock::now();
+                    const bool profile =
+                        context.Diagnostics != DiagnosticsMode::Disabled;
+                    const auto started = profile
+                        ? std::chrono::steady_clock::now()
+                        : std::chrono::steady_clock::time_point {};
                     try
                     {
                         system.Run(
@@ -1240,18 +1439,21 @@ namespace NGIN::ECS
                     }
                     catch (...)
                     {
-                        system.LastDurationNanoseconds =
-                            static_cast<NGIN::UInt64>(
-                                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                    std::chrono::steady_clock::now() - started)
-                                    .count());
+                        system.LastDurationNanoseconds = profile
+                            ? static_cast<NGIN::UInt64>(
+                                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - started)
+                                      .count())
+                            : 0;
                         system.LastRunFailed = true;
                         throw;
                     }
-                    system.LastDurationNanoseconds = static_cast<NGIN::UInt64>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - started)
-                            .count());
+                    system.LastDurationNanoseconds = profile
+                        ? static_cast<NGIN::UInt64>(
+                              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - started)
+                                  .count())
+                        : 0;
                     system.LastCommandCount = commands.Size() - commandCountBefore;
                     if (!system.Structural)
                     {
@@ -1280,84 +1482,183 @@ namespace NGIN::ECS
         RunResult RunParallel(
             World& world,
             const RunContext& context,
-            ExecutionMode mode)
+            ExecutionMode mode,
+            detail::WorkerPool& workers)
         {
             RunResult result {};
             result.ChangeVersion = context.ChangeVersion;
 
             for (const auto& stage : m_stages)
             {
-                std::vector<std::unique_ptr<Commands>> commandBuffers;
-                std::vector<std::future<std::exception_ptr>> tasks;
-                std::vector<bool> ran;
-                commandBuffers.reserve(stage.size());
-                tasks.reserve(stage.size());
-                ran.reserve(stage.size());
-                world.SetParallelQueries(true);
-
-                std::vector<std::exception_ptr> failures(stage.size());
-                try
+                if (stage.size() == 1)
                 {
-                    for (const auto systemIndex : stage)
+                    auto& system = m_systems[stage.front()];
+                    if (system.Iteration == IterationPolicy::ParallelChunks)
                     {
-                        commandBuffers.push_back(std::make_unique<Commands>());
-                        auto* commands = commandBuffers.back().get();
-                        auto& system = m_systems[systemIndex];
                         const bool shouldRun =
                             !system.Condition || system.Condition(context);
-                        ran.push_back(shouldRun);
                         system.LastCondition = shouldRun
                                                    ? ConditionResult::Passed
                                                    : ConditionResult::Skipped;
-                        tasks.push_back(std::async(
-                            shouldRun && !system.Exclusive && !system.MainThread
-                                ? std::launch::async
-                                : std::launch::deferred,
-                            [&, systemIndex, commands, shouldRun]() -> std::exception_ptr {
-                                if (!shouldRun)
-                                {
-                                    return nullptr;
-                                }
-                                try
-                                {
-                                    auto& system = m_systems[systemIndex];
-                                    system.LastRunFailed = false;
-                                    const auto started = std::chrono::steady_clock::now();
-                                    system.Run(
-                                        world,
-                                        *commands,
-                                        context,
-                                        system.LastSuccessfulChangeVersion);
-                                    system.LastDurationNanoseconds =
-                                        static_cast<NGIN::UInt64>(
-                                            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                std::chrono::steady_clock::now() - started)
-                                                .count());
-                                    system.LastCommandCount = commands->Size();
-                                    return nullptr;
-                                }
-                                catch (...)
-                                {
-                                    m_systems[systemIndex].LastRunFailed = true;
-                                    return std::current_exception();
-                                }
-                            }));
+                        if (!shouldRun)
+                        {
+                            continue;
+                        }
+                        system.LastRunFailed = false;
+                        const bool profile =
+                            context.Diagnostics != DiagnosticsMode::Disabled;
+                        const auto started = profile
+                            ? std::chrono::steady_clock::now()
+                            : std::chrono::steady_clock::time_point {};
+                        world.SetParallelQueries(true);
+                        try
+                        {
+                            system.ParallelRun(
+                                world,
+                                context,
+                                system.LastSuccessfulChangeVersion,
+                                workers,
+                                system.ParallelMinimumRows);
+                        }
+                        catch (...)
+                        {
+                            world.SetParallelQueries(false);
+                            system.LastRunFailed = true;
+                            system.LastDurationNanoseconds = profile
+                                ? static_cast<NGIN::UInt64>(
+                                      std::chrono::duration_cast<
+                                          std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - started)
+                                          .count())
+                                : 0;
+                            m_lastExecutionMode = mode;
+                            throw ExecutionError(
+                                "Parallel ECS chunk system failed in: " +
+                                    system.Name,
+                                result);
+                        }
+                        world.SetParallelQueries(false);
+                        system.LastDurationNanoseconds = profile
+                            ? static_cast<NGIN::UInt64>(
+                                  std::chrono::duration_cast<
+                                      std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - started)
+                                      .count())
+                            : 0;
+                        system.LastCommandCount = 0;
+                        system.LastSuccessfulChangeVersion =
+                            context.ChangeVersion;
+                        ++result.SystemsCompleted;
+                        continue;
                     }
+                }
 
-                    for (std::size_t index = 0; index < tasks.size(); ++index)
+                std::vector<std::unique_ptr<Commands>> commandBuffers;
+                std::vector<bool> ran;
+                commandBuffers.reserve(stage.size());
+                ran.reserve(stage.size());
+                std::vector<std::exception_ptr> failures(stage.size());
+
+                for (const auto systemIndex : stage)
+                {
+                    commandBuffers.push_back(std::make_unique<Commands>());
+                    auto& system = m_systems[systemIndex];
+                    const bool shouldRun =
+                        !system.Condition || system.Condition(context);
+                    ran.push_back(shouldRun);
+                    system.LastCondition = shouldRun
+                                               ? ConditionResult::Passed
+                                               : ConditionResult::Skipped;
+                }
+
+                const auto runSystem = [&](std::size_t stageIndex) {
+                    if (!ran[stageIndex])
                     {
-                        failures[index] = tasks[index].get();
+                        return;
+                    }
+                    const auto systemIndex = stage[stageIndex];
+                    auto& system = m_systems[systemIndex];
+                    auto& commands = *commandBuffers[stageIndex];
+                    system.LastRunFailed = false;
+                    const bool profile =
+                        context.Diagnostics != DiagnosticsMode::Disabled;
+                    const auto started = profile
+                        ? std::chrono::steady_clock::now()
+                        : std::chrono::steady_clock::time_point {};
+                    try
+                    {
+                        if (system.Iteration == IterationPolicy::ParallelChunks)
+                        {
+                            system.ParallelRun(
+                                world,
+                                context,
+                                system.LastSuccessfulChangeVersion,
+                                workers,
+                                system.ParallelMinimumRows);
+                        }
+                        else
+                        {
+                            system.Run(
+                                world,
+                                commands,
+                                context,
+                                system.LastSuccessfulChangeVersion);
+                        }
+                    }
+                    catch (...)
+                    {
+                        system.LastRunFailed = true;
+                        failures[stageIndex] = std::current_exception();
+                    }
+                    system.LastDurationNanoseconds = profile
+                        ? static_cast<NGIN::UInt64>(
+                              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - started)
+                                  .count())
+                        : 0;
+                    system.LastCommandCount = commands.Size();
+                };
+
+                world.SetParallelQueries(true);
+                try
+                {
+                    NGIN::UIntSize workerSystems = 0;
+                    for (std::size_t stageIndex = 0;
+                         stageIndex < stage.size();
+                         ++stageIndex)
+                    {
+                        const auto& system = m_systems[stage[stageIndex]];
+                        workerSystems += static_cast<NGIN::UIntSize>(
+                            ran[stageIndex] &&
+                            !system.Exclusive &&
+                            !system.MainThread &&
+                            system.Iteration != IterationPolicy::ParallelChunks);
+                    }
+                    if (workerSystems != 0)
+                    {
+                        workers.Execute(stage.size(), [&](NGIN::UIntSize stageIndex) {
+                            const auto& system = m_systems[stage[stageIndex]];
+                            if (!system.Exclusive && !system.MainThread &&
+                                system.Iteration != IterationPolicy::ParallelChunks)
+                            {
+                                runSystem(stageIndex);
+                            }
+                        });
+                    }
+                    for (std::size_t stageIndex = 0;
+                         stageIndex < stage.size();
+                         ++stageIndex)
+                    {
+                        const auto& system = m_systems[stage[stageIndex]];
+                        if (system.Exclusive || system.MainThread ||
+                            system.Iteration == IterationPolicy::ParallelChunks)
+                        {
+                            runSystem(stageIndex);
+                        }
                     }
                 }
                 catch (...)
                 {
-                    for (auto& task : tasks)
-                    {
-                        if (task.valid())
-                        {
-                            task.wait();
-                        }
-                    }
                     world.SetParallelQueries(false);
                     throw;
                 }
@@ -1909,7 +2210,7 @@ namespace NGIN::ECS
         World& world,
         const RunContext& context)
     {
-        return schedule.RunParallel(world, context, Mode());
+        return schedule.RunParallel(world, context, Mode(), m_workers);
     }
 
     inline RunResult DeterministicParallelExecutor::Execute(
@@ -1917,6 +2218,6 @@ namespace NGIN::ECS
         World& world,
         const RunContext& context)
     {
-        return schedule.RunParallel(world, context, Mode());
+        return schedule.RunParallel(world, context, Mode(), m_workers);
     }
 }

@@ -19,7 +19,7 @@ Consume the exported target:
 cmake_minimum_required(VERSION 3.20)
 project(MyGame LANGUAGES CXX)
 
-find_package(NGINECS 0.3 CONFIG REQUIRED)
+find_package(NGINECS 0.4 CONFIG REQUIRED)
 
 add_executable(MyGame main.cpp)
 target_link_libraries(MyGame PRIVATE NGIN::ECS)
@@ -52,7 +52,7 @@ Declare the package inside your product section:
 <Application>
   <Uses>
     <Package Name="NGIN.ECS"
-             Version=">=0.3.0 &lt;0.4.0"
+             Version=">=0.4.0 &lt;0.5.0"
              Scope="Target" />
   </Uses>
   <Build>

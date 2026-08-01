@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <iostream>
@@ -28,6 +29,11 @@ namespace
     {
     };
 
+    struct ComputeValue
+    {
+        double Value {1.0};
+    };
+
     struct BenchmarkObservation
     {
         NGIN::UIntSize StorageBytes {0};
@@ -36,7 +42,7 @@ namespace
     template<typename Fn>
     void RunBenchmark(std::string_view name, int entityCount, Fn&& function)
     {
-        constexpr int iterations = 7;
+        constexpr int iterations = 15;
         (void)function();
 
         std::vector<long long> samples;
@@ -56,6 +62,9 @@ namespace
         const auto minimum = samples.front();
         const auto median = samples[samples.size() / 2];
         const auto p90 = samples[((samples.size() - 1U) * 9U) / 10U];
+        const bool noisy = median > 0 &&
+            static_cast<double>(p90 - minimum) /
+                    static_cast<double>(median) > 0.15;
         const auto bytesPerEntity = entityCount == 0
             ? 0.0
             : static_cast<double>(observation.StorageBytes) /
@@ -70,6 +79,7 @@ namespace
                   << ",\"minimum_us\":" << minimum
                   << ",\"median_us\":" << median
                   << ",\"p90_us\":" << p90
+                  << ",\"noisy\":" << (noisy ? "true" : "false")
                   << ",\"storage_bytes\":" << observation.StorageBytes
                   << ",\"storage_bytes_per_entity\":" << bytesPerEntity
                   << "}\n";
@@ -174,6 +184,197 @@ int main()
             RunContext {
                 .ChangeVersion = queryWorld.CurrentChangeVersion()});
         return BenchmarkObservation {queryWorld.Stats().EstimatedStorageBytes};
+    });
+
+    Schedule parallelMemorySchedule;
+    const auto parallelMemorySystem = parallelMemorySchedule.Each(
+        "ParallelMove",
+        [](Transform& transform, const Velocity& velocity) {
+            transform.x += velocity.x;
+            transform.y += velocity.y;
+            transform.z += velocity.z;
+        });
+    parallelMemorySchedule.SetIterationPolicy(
+        parallelMemorySystem,
+        IterationPolicy::ParallelChunks,
+        1);
+    ParallelExecutor parallelExecutor {8};
+    RunBenchmark("ngin.schedule.parallel_chunks.memory", entityCount, [&] {
+        queryWorld.AdvanceChangeVersion();
+        (void)parallelMemorySchedule.Run(
+            queryWorld,
+            parallelExecutor,
+            RunContext {
+                .ChangeVersion = queryWorld.CurrentChangeVersion()});
+        return BenchmarkObservation {queryWorld.Stats().EstimatedStorageBytes};
+    });
+
+    constexpr int scaleEntityCount = 262144;
+    constexpr int scaleFrames = 64;
+    World scaleWorld;
+    scaleWorld.ReserveEntities(scaleEntityCount);
+    scaleWorld.ReserveArchetype<Transform, Velocity>(scaleEntityCount);
+    (void)scaleWorld.SpawnBatch(
+        scaleEntityCount,
+        Transform {},
+        Velocity {1, 2, 3});
+    Schedule scaleSerialSchedule;
+    (void)scaleSerialSchedule.Each(
+        "Move",
+        [](Transform& transform, const Velocity& velocity) {
+            transform.x += velocity.x;
+            transform.y += velocity.y;
+            transform.z += velocity.z;
+        });
+    Schedule scaleParallelSchedule;
+    const auto scaleParallelSystem = scaleParallelSchedule.Each(
+        "Move",
+        [](Transform& transform, const Velocity& velocity) {
+            transform.x += velocity.x;
+            transform.y += velocity.y;
+            transform.z += velocity.z;
+        });
+    scaleParallelSchedule.SetIterationPolicy(
+        scaleParallelSystem,
+        IterationPolicy::ParallelChunks,
+        1);
+    RunBenchmark("ngin.schedule.serial.memory.scale", scaleEntityCount, [&] {
+        for (int frame = 0; frame < scaleFrames; ++frame)
+        {
+            scaleWorld.AdvanceChangeVersion();
+            (void)scaleSerialSchedule.Run(
+                scaleWorld,
+                serialExecutor,
+                RunContext {.ChangeVersion = scaleWorld.CurrentChangeVersion()});
+        }
+        return BenchmarkObservation {scaleWorld.Stats().EstimatedStorageBytes};
+    });
+    RunBenchmark("ngin.schedule.parallel_chunks.memory.scale", scaleEntityCount, [&] {
+        for (int frame = 0; frame < scaleFrames; ++frame)
+        {
+            scaleWorld.AdvanceChangeVersion();
+            (void)scaleParallelSchedule.Run(
+                scaleWorld,
+                parallelExecutor,
+                RunContext {.ChangeVersion = scaleWorld.CurrentChangeVersion()});
+        }
+        return BenchmarkObservation {scaleWorld.Stats().EstimatedStorageBytes};
+    });
+
+    RunBenchmark("ngin.schedule.each.diagnostics_rolling", entityCount, [&] {
+        queryWorld.AdvanceChangeVersion();
+        (void)eachSchedule.Run(
+            queryWorld,
+            serialExecutor,
+            RunContext {
+                .ChangeVersion = queryWorld.CurrentChangeVersion(),
+                .Diagnostics = DiagnosticsMode::Rolling,
+            });
+        auto profile = eachSchedule.CaptureProfile();
+        if (profile.Stages.empty())
+        {
+            std::abort();
+        }
+        return BenchmarkObservation {queryWorld.Stats().EstimatedStorageBytes};
+    });
+
+    RunBenchmark("ngin.schedule.each.diagnostics_trace", entityCount, [&] {
+        queryWorld.AdvanceChangeVersion();
+        (void)eachSchedule.Run(
+            queryWorld,
+            serialExecutor,
+            RunContext {
+                .ChangeVersion = queryWorld.CurrentChangeVersion(),
+                .Diagnostics = DiagnosticsMode::Trace,
+            });
+        auto profile = eachSchedule.CaptureProfile();
+        if (profile.Stages.empty())
+        {
+            std::abort();
+        }
+        return BenchmarkObservation {queryWorld.Stats().EstimatedStorageBytes};
+    });
+
+    World smallWorld;
+    constexpr int smallFrames = 1024;
+    (void)smallWorld.SpawnBatch(1024, Transform {}, Velocity {1, 2, 3});
+    Schedule smallSerialSchedule;
+    (void)smallSerialSchedule.Each(
+        "SmallMove",
+        [](Transform& transform, const Velocity& velocity) {
+            transform.x += velocity.x;
+        });
+    Schedule smallParallelSchedule;
+    const auto smallSystem = smallParallelSchedule.Each(
+        "SmallMove",
+        [](Transform& transform, const Velocity& velocity) {
+            transform.x += velocity.x;
+        });
+    smallParallelSchedule.SetIterationPolicy(
+        smallSystem,
+        IterationPolicy::ParallelChunks,
+        4096);
+    RunBenchmark("ngin.schedule.serial.small", 1024, [&] {
+        for (int frame = 0; frame < smallFrames; ++frame)
+        {
+            smallWorld.AdvanceChangeVersion();
+            (void)smallSerialSchedule.Run(
+                smallWorld,
+                serialExecutor,
+                RunContext {.ChangeVersion = smallWorld.CurrentChangeVersion()});
+        }
+        return BenchmarkObservation {smallWorld.Stats().EstimatedStorageBytes};
+    });
+    RunBenchmark("ngin.schedule.parallel_chunks.small_fallback", 1024, [&] {
+        for (int frame = 0; frame < smallFrames; ++frame)
+        {
+            smallWorld.AdvanceChangeVersion();
+            (void)smallParallelSchedule.Run(
+                smallWorld,
+                parallelExecutor,
+                RunContext {.ChangeVersion = smallWorld.CurrentChangeVersion()});
+        }
+        return BenchmarkObservation {smallWorld.Stats().EstimatedStorageBytes};
+    });
+
+    World computeWorld;
+    computeWorld.ReserveEntities(entityCount);
+    computeWorld.ReserveArchetype<ComputeValue>(entityCount);
+    (void)computeWorld.SpawnBatch(entityCount, ComputeValue {});
+    const auto computeKernel = [](ComputeValue& value) {
+        auto result = value.Value;
+        for (int iteration = 0; iteration < 128; ++iteration)
+        {
+            result = result * 1.0000001192092896 + 0.0000009536743164;
+            result -= std::floor(result * 0.0001) * 0.00001;
+        }
+        value.Value = result;
+    };
+    Schedule serialComputeSchedule;
+    (void)serialComputeSchedule.Each("Compute", computeKernel);
+    RunBenchmark("ngin.schedule.serial.compute", entityCount, [&] {
+        computeWorld.AdvanceChangeVersion();
+        (void)serialComputeSchedule.Run(
+            computeWorld,
+            serialExecutor,
+            RunContext {.ChangeVersion = computeWorld.CurrentChangeVersion()});
+        return BenchmarkObservation {computeWorld.Stats().EstimatedStorageBytes};
+    });
+
+    Schedule parallelComputeSchedule;
+    const auto parallelComputeSystem =
+        parallelComputeSchedule.Each("Compute", computeKernel);
+    parallelComputeSchedule.SetIterationPolicy(
+        parallelComputeSystem,
+        IterationPolicy::ParallelChunks,
+        1);
+    RunBenchmark("ngin.schedule.parallel_chunks.compute", entityCount, [&] {
+        computeWorld.AdvanceChangeVersion();
+        (void)parallelComputeSchedule.Run(
+            computeWorld,
+            parallelExecutor,
+            RunContext {.ChangeVersion = computeWorld.CurrentChangeVersion()});
+        return BenchmarkObservation {computeWorld.Stats().EstimatedStorageBytes};
     });
 
     RunBenchmark("ngin.commands", entityCount, [&] {

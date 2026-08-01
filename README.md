@@ -70,11 +70,11 @@ Or jump straight to the [documentation map](docs/README.md) or
 ## Add It To CMake
 
 ```cmake
-find_package(NGINECS 0.3 CONFIG REQUIRED)
+find_package(NGINECS 0.4 CONFIG REQUIRED)
 target_link_libraries(MyGame PRIVATE NGIN::ECS)
 ```
 
-NGIN.ECS 0.3 requires CMake 3.20+, C++23, and NGIN.Base 0.1.x. See
+NGIN.ECS 0.4 requires CMake 3.20+, C++23, and NGIN.Base 0.1.x. See
 [Installation](docs/Installation.md) for installed, source-tree, and NGIN
 workspace setups.
 
@@ -83,5 +83,8 @@ workspace setups.
 The supported artifact is a static library. Binary compatibility is not
 promised before 1.0. Version 0.3 intentionally replaces the old `Scheduler`
 API; existing users should follow the [0.2 → 0.3 migration](docs/Migration.md).
+
+Version 0.4 keeps that programming model and adds persistent worker pools,
+opt-in chunk-parallel `Each`, reservation APIs, and bounded frame profiling.
 
 Headers under `NGIN/ECS/Detail` are implementation details.

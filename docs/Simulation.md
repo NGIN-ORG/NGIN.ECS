@@ -42,6 +42,7 @@ changes.
 Simulation game {
     SimulationConfig {
         .Execution = ExecutionMode::DeterministicParallel,
+        .ParallelWorkerCount = 0, // automatic
         .FixedDeltaTime = 1.0 / 60.0,
         .MaxFixedStepsPerFrame = 8}};
 ```
@@ -49,6 +50,32 @@ Simulation game {
 - Set `FixedDeltaTime` to `0.0` to disable fixed updates.
 - `MaxFixedStepsPerFrame` limits catch-up work after a slow frame.
 - The simulation carries unused fixed time into the next frame.
+
+## Frame Profiling
+
+Profiling is disabled by default. Rolling mode keeps a bounded history of
+owning snapshots; trace mode uses the same bounded data and enables the
+intended Chrome Trace workflow.
+
+```cpp
+Simulation game {SimulationConfig {
+    .Diagnostics = {
+        .Mode = DiagnosticsMode::Rolling,
+        .HistoryLength = 120,
+    },
+    .FixedDeltaTime = 0.0,
+}};
+
+game.Step({.DeltaTime = 1.0 / 60.0});
+const FrameProfile* frame = game.LastFrameProfile();
+std::string traceJson = game.ExportChromeTrace();
+```
+
+`FrameProfile` owns its schedule, stage, and system names and timings, so it
+remains valid after later frames. `Profiles()` exposes the bounded history.
+Chrome trace output has schema version 1 and can be loaded through
+`chrome://tracing` or Perfetto. Disabled mode retains no history and skips the
+timing clock reads.
 
 `FrameInfo::DeltaTime` comes from your application. The simulation fills
 `FrameIndex`. Fixed systems may additionally request `FixedStepInfo`, whose

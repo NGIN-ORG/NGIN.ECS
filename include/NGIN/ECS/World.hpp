@@ -7,7 +7,10 @@
 #include <NGIN/Containers/HashMap.hpp>
 #include <NGIN/Containers/Vector.hpp>
 
+#include <array>
 #include <atomic>
+#include <cstring>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -62,11 +65,32 @@ namespace NGIN::ECS
             ++m_currentChangeVersion;
         }
 
+        void ReserveEntities(NGIN::UIntSize capacity)
+        {
+            ValidateStructuralMutation();
+            m_entities.Reserve(capacity);
+            m_slots.Reserve(capacity);
+        }
+
+        template<typename... Components>
+        void ReserveArchetype(NGIN::UIntSize capacity)
+        {
+            static_assert(
+                detail::UniqueComponentsV<Components...>,
+                "World::ReserveArchetype cannot contain duplicate component types.");
+            ValidateStructuralMutation();
+            const auto archetypeIndex =
+                GetOrCreateArchetypeFor<std::remove_cvref_t<Components>...>();
+            m_archetypes[archetypeIndex]->ReserveRows(capacity);
+        }
+
         [[nodiscard]] EntityId Spawn()
         {
             ValidateStructuralMutation();
-            NGIN::Containers::Vector<ComponentPayload> payloads;
-            return SpawnWithPayloads(payloads);
+            const std::array<ComponentPayload, 0> payloads {};
+            return SpawnWithPayloads(
+                payloads,
+                GetOrCreateArchetypeFor<>());
         }
 
         template<typename... Cs>
@@ -75,10 +99,11 @@ namespace NGIN::ECS
             static_assert(detail::UniqueComponentsV<Cs...>,
                           "World::Spawn cannot contain duplicate component types.");
             ValidateStructuralMutation();
-            NGIN::Containers::Vector<ComponentPayload> payloads;
-            payloads.Reserve(sizeof...(Cs));
-            (payloads.EmplaceBack(CapturePayload(std::forward<Cs>(components))), ...);
-            return SpawnWithPayloads(payloads);
+            const auto archetypeIndex =
+                GetOrCreateArchetypeFor<std::remove_cvref_t<Cs>...>();
+            const std::array<ComponentPayload, sizeof...(Cs)> payloads {
+                MakePayload(std::forward<Cs>(components))...};
+            return SpawnWithPayloads(payloads, archetypeIndex);
         }
 
         template<typename... Cs>
@@ -94,11 +119,10 @@ namespace NGIN::ECS
                 "World::SpawnBatch component prototypes must be copy constructible.");
             ValidateStructuralMutation();
 
-            NGIN::Containers::Vector<ComponentPayload> payloads;
-            payloads.Reserve(sizeof...(Cs));
-            (payloads.EmplaceBack(CapturePayload(components)), ...);
             const auto archetypeIndex =
-                GetOrCreateArchetypeIndex(BuildSignatureFromPayloads(payloads));
+                GetOrCreateArchetypeFor<std::remove_cvref_t<Cs>...>();
+            const std::array<ComponentPayload, sizeof...(Cs)> payloads {
+                MakePayload(components)...};
 
             NGIN::Containers::Vector<EntityId> entities;
             entities.Reserve(count);
@@ -124,15 +148,15 @@ namespace NGIN::ECS
         void Despawn(EntityId entityId)
         {
             ValidateStructuralMutation();
-            if (!IsAlive(entityId))
+            auto* slot = FindLiveSlot(entityId);
+            if (!slot)
             {
                 return;
             }
 
             const auto entityIndex = GetEntityIndex(entityId);
-            auto&      slot        = m_slots[entityIndex];
-            auto       location    = slot.Location;
-            auto*      archetype   = m_archetypes[location.ArchetypeIndex].Get();
+            auto       location    = slot->Location;
+            auto*      archetype   = location.ArchetypePtr;
             if (archetype)
             {
                 archetype->RemoveRow(location.ChunkIndex, location.RowIndex, [&](EntityId movedEntity,
@@ -145,14 +169,23 @@ namespace NGIN::ECS
             }
 
             m_entities.Destroy(entityId);
-            slot.Generation = m_entities.GenerationAtIndex(entityIndex);
-            slot.Alive      = false;
-            slot.Location   = {};
+            slot->Generation = m_entities.GenerationAtIndex(entityIndex);
+            slot->Alive      = false;
+            slot->Location   = {};
+        }
+
+        void DespawnBatch(std::span<const EntityId> entities)
+        {
+            ValidateStructuralMutation();
+            for (const auto entity : entities)
+            {
+                Despawn(entity);
+            }
         }
 
         [[nodiscard]] bool IsAlive(EntityId entityId) const noexcept
         {
-            return m_entities.IsAlive(entityId);
+            return FindLiveSlot(entityId) != nullptr;
         }
 
         [[nodiscard]] NGIN::UInt64 AliveCount() const noexcept
@@ -168,44 +201,33 @@ namespace NGIN::ECS
             m_archIndex.Clear();
             m_slots.Clear();
             m_transitionPlans.clear();
+            m_transitionDestinations.clear();
             ++m_schemaGeneration;
         }
 
         template<typename T>
         [[nodiscard]] bool Has(EntityId entityId) const noexcept
         {
-            if (!IsAlive(entityId))
+            const auto* slot = FindLiveSlot(entityId);
+            if (!slot)
             {
                 return false;
             }
-
-            const auto& slot = m_slots[GetEntityIndex(entityId)];
-            if (!slot.Location.IsValid())
-            {
-                return false;
-            }
-
-            const auto* archetype = m_archetypes[slot.Location.ArchetypeIndex].Get();
-            return archetype->HasComponent(GetTypeId<T>());
+            return slot->Location.ArchetypePtr->HasComponent(GetTypeId<T>());
         }
 
         template<typename T>
         [[nodiscard]] const std::remove_cvref_t<T>* TryGet(EntityId entityId) const noexcept
         {
             using Component = std::remove_cvref_t<T>;
-            if (!IsAlive(entityId))
+            const auto* slot = FindLiveSlot(entityId);
+            if (!slot)
             {
                 return nullptr;
             }
-
-            const auto& slot = m_slots[GetEntityIndex(entityId)];
-            if (!slot.Location.IsValid())
-            {
-                return nullptr;
-            }
-
-            const auto* archetype = m_archetypes[slot.Location.ArchetypeIndex].Get();
-            const auto  column    = archetype->FindColumnIndex(GetTypeId<T>());
+            const auto* archetype = slot->Location.ArchetypePtr;
+            const auto column =
+                archetype->FindColumnIndex(GetTypeId<Component>());
             if (column == kInvalidIndex)
             {
                 return nullptr;
@@ -217,9 +239,9 @@ namespace NGIN::ECS
                 return &instance;
             }
 
-            const auto* chunk = archetype->GetChunk(slot.Location.ChunkIndex);
+            const auto* chunk = slot->Location.ChunkPtr;
             return static_cast<const Component*>(
-                chunk->ComponentPtr(column, slot.Location.RowIndex));
+                chunk->ComponentPtr(column, slot->Location.RowIndex));
         }
 
         template<typename T>
@@ -232,37 +254,51 @@ namespace NGIN::ECS
                           "Tag components do not expose mutable data.");
             if (m_iterationDepth != 0 ||
                 (m_parallelQueries &&
-                 m_parallelIterationDepth.load(std::memory_order_acquire) != 0) ||
-                !IsAlive(entityId))
+                 m_parallelIterationDepth.load(std::memory_order_acquire) != 0))
             {
                 return nullptr;
             }
 
-            const auto& slot = m_slots[GetEntityIndex(entityId)];
-            if (!slot.Location.IsValid())
+            auto* slot = FindLiveSlot(entityId);
+            if (!slot)
             {
                 return nullptr;
             }
-
-            auto* archetype = m_archetypes[slot.Location.ArchetypeIndex].Get();
-            const auto column = archetype->FindColumnIndex(GetTypeId<T>());
+            auto* archetype = slot->Location.ArchetypePtr;
+            const auto column =
+                archetype->FindColumnIndex(GetTypeId<Component>());
             if (column == kInvalidIndex)
             {
                 return nullptr;
             }
 
-            auto* chunk = archetype->GetChunk(slot.Location.ChunkIndex);
-            chunk->SetChangedTick(column, slot.Location.RowIndex, m_currentChangeVersion);
+            auto* chunk = slot->Location.ChunkPtr;
+            chunk->SetChangedTick(column, slot->Location.RowIndex, m_currentChangeVersion);
             return static_cast<Component*>(
-                chunk->ComponentPtr(column, slot.Location.RowIndex));
+                chunk->ComponentPtr(column, slot->Location.RowIndex));
         }
 
         template<typename T>
         [[nodiscard]] const std::remove_cvref_t<T>& Get(EntityId entityId) const
         {
-            if (const auto* component = TryGet<T>(entityId))
+            using Component = std::remove_cvref_t<T>;
+            if (const auto* slot = FindLiveSlot(entityId); slot) [[likely]]
             {
-                return *component;
+                const auto* archetype = slot->Location.ArchetypePtr;
+                const auto column =
+                    archetype->FindColumnIndex(GetTypeId<Component>());
+                if (column != kInvalidIndex) [[likely]]
+                {
+                    if constexpr (std::is_empty_v<Component>)
+                    {
+                        static Component instance {};
+                        return instance;
+                    }
+                    return *static_cast<const Component*>(
+                        slot->Location.ChunkPtr->ComponentPtr(
+                            column,
+                            slot->Location.RowIndex));
+                }
             }
             throw std::out_of_range(
                 ComponentFailureMessage<T>("World::Get", entityId));
@@ -285,8 +321,10 @@ namespace NGIN::ECS
         void Add(EntityId entityId, U&& value)
         {
             ValidateStructuralMutation();
-            ValidateAlive(entityId, "World::Add");
-            if (Has<T>(entityId))
+            auto* slot = RequireLiveSlot(entityId, "World::Add");
+            auto* sourceArchetype = slot->Location.ArchetypePtr;
+            const auto typeId = GetTypeId<T>();
+            if (sourceArchetype->FindColumnIndex(typeId) != kInvalidIndex)
             {
                 throw std::invalid_argument(ComponentFailureMessage<T>(
                     "World::Add",
@@ -294,22 +332,36 @@ namespace NGIN::ECS
                     "component already exists"));
             }
 
-            NGIN::Containers::Vector<ComponentPayload> payloads;
-            payloads.EmplaceBack(CaptureTypedPayload<T>(std::forward<U>(value)));
-            MoveEntityToSignature(entityId, BuildSignatureWithAdded<T>(entityId), payloads);
+            RegisterComponent<T>();
+            const std::array<ComponentPayload, 1> payloads {
+                MakeTypedPayload<T>(std::forward<U>(value))};
+            MoveEntityToArchetype(
+                entityId,
+                GetOrCreateTransitionDestination(
+                    slot->Location.ArchetypeIndex,
+                    typeId,
+                    true),
+                payloads);
         }
 
         template<typename T>
         [[nodiscard]] bool Remove(EntityId entityId)
         {
             ValidateStructuralMutation();
-            ValidateAlive(entityId, "World::Remove");
-            if (!Has<T>(entityId))
+            auto* slot = RequireLiveSlot(entityId, "World::Remove");
+            const auto typeId = GetTypeId<T>();
+            if (slot->Location.ArchetypePtr->FindColumnIndex(typeId) == kInvalidIndex)
             {
                 return false;
             }
 
-            MoveEntityToSignature(entityId, BuildSignatureWithRemoved<T>(entityId), {});
+            MoveEntityToArchetype(
+                entityId,
+                GetOrCreateTransitionDestination(
+                    slot->Location.ArchetypeIndex,
+                    typeId,
+                    false),
+                {});
             return true;
         }
 
@@ -317,13 +369,12 @@ namespace NGIN::ECS
         void Set(EntityId entityId, U&& value)
         {
             ValidateDirectMutation();
-            ValidateAlive(entityId, "World::Set");
+            auto* slot = RequireLiveSlot(entityId, "World::Set");
             using Component = std::remove_cvref_t<T>;
             static_assert(std::is_same_v<std::remove_cvref_t<U>, Component>,
                           "World::Set requires the value type to match the component type.");
 
-            const auto& slot = m_slots[GetEntityIndex(entityId)];
-            auto* archetype = m_archetypes[slot.Location.ArchetypeIndex].Get();
+            auto* archetype = slot->Location.ArchetypePtr;
             const auto column = archetype->FindColumnIndex(GetTypeId<Component>());
             if (column == kInvalidIndex)
             {
@@ -334,17 +385,17 @@ namespace NGIN::ECS
 
             if constexpr (std::is_empty_v<Component>)
             {
-                auto* chunk = archetype->GetChunk(slot.Location.ChunkIndex);
+                auto* chunk = slot->Location.ChunkPtr;
                 chunk->SetChangedTick(
                     column,
-                    slot.Location.RowIndex,
+                    slot->Location.RowIndex,
                     m_currentChangeVersion);
                 return;
             }
 
-            auto* chunk = archetype->GetChunk(slot.Location.ChunkIndex);
+            auto* chunk = slot->Location.ChunkPtr;
             auto* component = static_cast<Component*>(
-                chunk->ComponentPtr(column, slot.Location.RowIndex));
+                chunk->ComponentPtr(column, slot->Location.RowIndex));
             if (!component)
             {
                 throw std::out_of_range(ComponentFailureMessage<Component>(
@@ -355,7 +406,7 @@ namespace NGIN::ECS
 
             const auto& info = archetype->ComponentAt(column);
             alignas(Component) std::byte replacementStorage[sizeof(Component)];
-            auto replacementPayload = CaptureTypedPayload<Component>(std::forward<U>(value));
+            auto replacementPayload = MakeTypedPayload<Component>(std::forward<U>(value));
             ConstructFromPayload(info, replacementStorage, replacementPayload);
             try
             {
@@ -369,7 +420,7 @@ namespace NGIN::ECS
             }
             chunk->SetChangedTick(
                 column,
-                slot.Location.RowIndex,
+                slot->Location.RowIndex,
                 m_currentChangeVersion);
         }
 
@@ -377,13 +428,13 @@ namespace NGIN::ECS
         void MarkChanged(EntityId entityId)
         {
             ValidateDirectMutation();
-            ValidateAlive(entityId, "World::MarkChanged");
-            auto* archetype = m_archetypes[m_slots[GetEntityIndex(entityId)].Location.ArchetypeIndex].Get();
+            auto* slot = RequireLiveSlot(entityId, "World::MarkChanged");
+            auto* archetype = slot->Location.ArchetypePtr;
             const auto column = archetype->ColumnIndexOf(GetTypeId<T>());
-            auto* chunk = archetype->GetChunk(m_slots[GetEntityIndex(entityId)].Location.ChunkIndex);
+            auto* chunk = slot->Location.ChunkPtr;
             chunk->SetChangedTick(
                 column,
-                m_slots[GetEntityIndex(entityId)].Location.RowIndex,
+                slot->Location.RowIndex,
                 m_currentChangeVersion);
         }
 
@@ -409,10 +460,16 @@ namespace NGIN::ECS
             NGIN::UIntSize ArchetypeIndex {kInvalidIndex};
             NGIN::UIntSize ChunkIndex {kInvalidIndex};
             NGIN::UIntSize RowIndex {kInvalidIndex};
+            Archetype*     ArchetypePtr {nullptr};
+            Chunk*         ChunkPtr {nullptr};
 
             [[nodiscard]] bool IsValid() const noexcept
             {
-                return ArchetypeIndex != kInvalidIndex && ChunkIndex != kInvalidIndex && RowIndex != kInvalidIndex;
+                return ArchetypeIndex != kInvalidIndex &&
+                       ChunkIndex != kInvalidIndex &&
+                       RowIndex != kInvalidIndex &&
+                       ArchetypePtr != nullptr &&
+                       ChunkPtr != nullptr;
             }
         };
 
@@ -454,25 +511,22 @@ namespace NGIN::ECS
         }
 
         template<typename T>
-        [[nodiscard]] ComponentPayload CapturePayload(T&& value)
+        [[nodiscard]] static ComponentPayload MakePayload(T&& value) noexcept
         {
-            using Component = std::remove_cvref_t<T>;
-            const auto& info = RegisterComponent<Component>();
             return ComponentPayload {
-                .id = info.id,
-                .Info = info,
+                .id = GetTypeId<std::remove_cvref_t<T>>(),
                 .Data = std::addressof(value),
                 .MoveConstruct = std::is_rvalue_reference_v<T&&>,
             };
         }
 
         template<typename T, typename U>
-        [[nodiscard]] ComponentPayload CaptureTypedPayload(U&& value)
+        [[nodiscard]] static ComponentPayload MakeTypedPayload(U&& value) noexcept
         {
             using Component = std::remove_cvref_t<T>;
             static_assert(std::is_same_v<std::remove_cvref_t<U>, Component>,
                           "World::Add/Set currently require the value type to match the component type exactly.");
-            return CapturePayload(std::forward<U>(value));
+            return MakePayload(std::forward<U>(value));
         }
 
         template<typename... Cs>
@@ -486,17 +540,21 @@ namespace NGIN::ECS
             return ArchetypeSignature::FromUnordered(std::move(types));
         }
 
-        [[nodiscard]] EntityId SpawnWithPayloads(
-            const NGIN::Containers::Vector<ComponentPayload>& payloads)
+        template<typename... Components>
+        [[nodiscard]] NGIN::UIntSize GetOrCreateArchetypeFor()
         {
-            return SpawnWithPayloads(
-                payloads,
-                GetOrCreateArchetypeIndex(
-                    BuildSignatureFromPayloads(payloads)));
+            static const ArchetypeSignature signature =
+                BuildSignature<Components...>();
+            if (const auto* existing = m_archIndex.GetPtr(signature))
+            {
+                return *existing;
+            }
+            (RegisterComponent<Components>(), ...);
+            return GetOrCreateArchetypeIndex(signature);
         }
 
         [[nodiscard]] EntityId SpawnWithPayloads(
-            const NGIN::Containers::Vector<ComponentPayload>& payloads,
+            std::span<const ComponentPayload> payloads,
             NGIN::UIntSize archetypeIndex)
         {
             const auto entityId = m_entities.Create();
@@ -523,18 +581,10 @@ namespace NGIN::ECS
             slot.Location.ArchetypeIndex = archetypeIndex;
             slot.Location.ChunkIndex     = rowAddress.ChunkIndex;
             slot.Location.RowIndex       = rowAddress.RowIndex;
+            slot.Location.ArchetypePtr   = m_archetypes[archetypeIndex].Get();
+            slot.Location.ChunkPtr       =
+                slot.Location.ArchetypePtr->GetChunk(rowAddress.ChunkIndex);
             return entityId;
-        }
-
-        [[nodiscard]] ArchetypeSignature BuildSignatureFromPayloads(const NGIN::Containers::Vector<ComponentPayload>& payloads)
-        {
-            NGIN::Containers::Vector<TypeId> types;
-            types.Reserve(payloads.Size());
-            for (NGIN::UIntSize index = 0; index < payloads.Size(); ++index)
-            {
-                types.EmplaceBack(payloads[index].id);
-            }
-            return ArchetypeSignature::FromUnordered(std::move(types));
         }
 
         void EnsureEntitySlot(EntityId entityId)
@@ -546,16 +596,41 @@ namespace NGIN::ECS
             }
         }
 
-        void ValidateAlive(EntityId entityId, std::string_view operation) const
+        [[nodiscard]] const EntitySlot* FindLiveSlot(EntityId entityId) const noexcept
         {
-            if (!IsAlive(entityId))
+            const auto index = GetEntityIndex(entityId);
+            if (index >= m_slots.Size())
             {
-                throw std::out_of_range(
-                    std::string(operation) +
-                    " failed: entity " +
-                    std::to_string(entityId.PackedValue()) +
-                    " is stale or not alive.");
+                return nullptr;
             }
+            const auto& slot = m_slots[index];
+            return slot.Alive &&
+                           slot.Generation == GetEntityGeneration(entityId) &&
+                           slot.Location.ArchetypePtr != nullptr &&
+                           slot.Location.ChunkPtr != nullptr
+                       ? &slot
+                       : nullptr;
+        }
+
+        [[nodiscard]] EntitySlot* FindLiveSlot(EntityId entityId) noexcept
+        {
+            return const_cast<EntitySlot*>(
+                std::as_const(*this).FindLiveSlot(entityId));
+        }
+
+        [[nodiscard]] EntitySlot* RequireLiveSlot(
+            EntityId entityId,
+            std::string_view operation)
+        {
+            if (auto* slot = FindLiveSlot(entityId))
+            {
+                return slot;
+            }
+            throw std::out_of_range(
+                std::string(operation) +
+                " failed: entity " +
+                std::to_string(entityId.PackedValue()) +
+                " is stale or not alive.");
         }
 
         template<typename T>
@@ -604,13 +679,15 @@ namespace NGIN::ECS
             return archetypeIndex;
         }
 
-        [[nodiscard]] const ComponentPayload* FindPayload(const NGIN::Containers::Vector<ComponentPayload>& payloads, TypeId typeId) const noexcept
+        [[nodiscard]] static const ComponentPayload* FindPayload(
+            std::span<const ComponentPayload> payloads,
+            TypeId typeId) noexcept
         {
-            for (NGIN::UIntSize index = 0; index < payloads.Size(); ++index)
+            for (const auto& payload : payloads)
             {
-                if (payloads[index].id == typeId)
+                if (payload.id == typeId)
                 {
-                    return &payloads[index];
+                    return &payload;
                 }
             }
             return nullptr;
@@ -620,6 +697,12 @@ namespace NGIN::ECS
         {
             if (info.IsEmpty)
             {
+                return;
+            }
+
+            if (info.IsPOD)
+            {
+                std::memcpy(destination, payload.Data, info.Size);
                 return;
             }
 
@@ -652,7 +735,7 @@ namespace NGIN::ECS
 
         [[nodiscard]] ArchetypeRowAddress InsertEntityIntoArchetype(EntityId entityId,
                                                                     NGIN::UIntSize archetypeIndex,
-                                                                    const NGIN::Containers::Vector<ComponentPayload>& payloads)
+                                                                    std::span<const ComponentPayload> payloads)
         {
             auto* archetype = m_archetypes[archetypeIndex].Get();
             return archetype->EmplaceRow(entityId,
@@ -678,42 +761,81 @@ namespace NGIN::ECS
             });
         }
 
-        template<typename T>
-        [[nodiscard]] ArchetypeSignature BuildSignatureWithAdded(EntityId entityId)
+        struct TransitionKey
         {
-            RegisterComponent<T>();
-            auto types = m_archetypes[m_slots[GetEntityIndex(entityId)].Location.ArchetypeIndex]->Signature().Types;
-            types.EmplaceBack(GetTypeId<T>());
-            return ArchetypeSignature::FromUnordered(std::move(types));
-        }
+            NGIN::UIntSize SourceArchetype {0};
+            TypeId         Component {0};
+            bool           Add {false};
 
-        template<typename T>
-        [[nodiscard]] ArchetypeSignature BuildSignatureWithRemoved(EntityId entityId)
+            [[nodiscard]] bool operator==(const TransitionKey&) const noexcept = default;
+        };
+
+        struct TransitionKeyHash
         {
-            auto types = m_archetypes[m_slots[GetEntityIndex(entityId)].Location.ArchetypeIndex]->Signature().Types;
-            const auto typeId = GetTypeId<T>();
-            NGIN::Containers::Vector<TypeId> filtered;
-            filtered.Reserve(types.Size());
-            for (NGIN::UIntSize index = 0; index < types.Size(); ++index)
+            [[nodiscard]] std::size_t operator()(const TransitionKey& key) const noexcept
             {
-                if (types[index] != typeId)
-                {
-                    filtered.EmplaceBack(types[index]);
-                }
+                auto hash = static_cast<std::size_t>(key.Component);
+                hash ^= static_cast<std::size_t>(key.SourceArchetype) +
+                        0x9e3779b97f4a7c15ULL + (hash << 6U) + (hash >> 2U);
+                hash ^= static_cast<std::size_t>(key.Add) +
+                        0x9e3779b97f4a7c15ULL + (hash << 6U) + (hash >> 2U);
+                return hash;
             }
-            return ArchetypeSignature::FromUnordered(std::move(filtered));
+        };
+
+        [[nodiscard]] NGIN::UIntSize GetOrCreateTransitionDestination(
+            NGIN::UIntSize sourceIndex,
+            TypeId component,
+            bool add)
+        {
+            const TransitionKey key {sourceIndex, component, add};
+            if (const auto found = m_transitionDestinations.find(key);
+                found != m_transitionDestinations.end())
+            {
+                return found->second;
+            }
+
+            const auto& sourceTypes =
+                m_archetypes[sourceIndex]->Signature().Types;
+            NGIN::Containers::Vector<TypeId> destinationTypes;
+            destinationTypes.Reserve(
+                sourceTypes.Size() + static_cast<NGIN::UIntSize>(add));
+
+            bool inserted = false;
+            for (const auto sourceType : sourceTypes)
+            {
+                if (add && !inserted && component < sourceType)
+                {
+                    destinationTypes.EmplaceBack(component);
+                    inserted = true;
+                }
+                if (!add && sourceType == component)
+                {
+                    continue;
+                }
+                destinationTypes.EmplaceBack(sourceType);
+            }
+            if (add && !inserted)
+            {
+                destinationTypes.EmplaceBack(component);
+            }
+
+            const auto destinationIndex = GetOrCreateArchetypeIndex(
+                ArchetypeSignature::FromOrdered(std::move(destinationTypes)));
+            m_transitionDestinations.emplace(key, destinationIndex);
+            return destinationIndex;
         }
 
-        void MoveEntityToSignature(EntityId entityId,
-                                   const ArchetypeSignature& destinationSignature,
-                                   const NGIN::Containers::Vector<ComponentPayload>& payloads)
+        void MoveEntityToArchetype(
+            EntityId entityId,
+            NGIN::UIntSize destinationIndex,
+            std::span<const ComponentPayload> payloads)
         {
             const auto entityIndex        = GetEntityIndex(entityId);
             const auto sourceLocation     = m_slots[entityIndex].Location;
-            const auto destinationIndex   = GetOrCreateArchetypeIndex(destinationSignature);
-            auto*      sourceArchetype    = m_archetypes[sourceLocation.ArchetypeIndex].Get();
+            auto*      sourceArchetype    = sourceLocation.ArchetypePtr;
             auto*      destinationArchetype = m_archetypes[destinationIndex].Get();
-            auto*      sourceChunk        = sourceArchetype->GetChunk(sourceLocation.ChunkIndex);
+            auto*      sourceChunk        = sourceLocation.ChunkPtr;
             const auto& transition = GetTransitionPlan(
                 sourceLocation.ArchetypeIndex,
                 destinationIndex);
@@ -734,7 +856,14 @@ namespace NGIN::ECS
                         {
                             auto* destinationPtr = destinationChunk.ComponentPtr(destinationColumn, destinationRow);
                             auto* sourcePtr      = const_cast<void*>(sourceChunk->ComponentPtr(sourceColumn, sourceLocation.RowIndex));
-                            if (destinationInfo.CopyConstruct)
+                            if (destinationInfo.IsPOD)
+                            {
+                                std::memcpy(
+                                    destinationPtr,
+                                    sourcePtr,
+                                    destinationInfo.Size);
+                            }
+                            else if (destinationInfo.CopyConstruct)
                             {
                                 destinationInfo.CopyConstruct(destinationPtr, sourcePtr);
                             }
@@ -772,6 +901,9 @@ namespace NGIN::ECS
             m_slots[entityIndex].Location.ArchetypeIndex = destinationIndex;
             m_slots[entityIndex].Location.ChunkIndex     = destinationAddress.ChunkIndex;
             m_slots[entityIndex].Location.RowIndex       = destinationAddress.RowIndex;
+            m_slots[entityIndex].Location.ArchetypePtr   = destinationArchetype;
+            m_slots[entityIndex].Location.ChunkPtr       =
+                destinationArchetype->GetChunk(destinationAddress.ChunkIndex);
 
             sourceArchetype->RemoveRowAfterRelocation(
                 sourceLocation.ChunkIndex,
@@ -931,6 +1063,8 @@ namespace NGIN::ECS
         NGIN::Containers::FlatHashMap<ArchetypeSignature, UIntSize>  m_archIndex;
         NGIN::Containers::FlatHashMap<TypeId, ComponentInfo>         m_componentRegistry;
         std::unordered_map<NGIN::UInt64, TransitionPlan>             m_transitionPlans;
+        std::unordered_map<TransitionKey, NGIN::UIntSize, TransitionKeyHash>
+                                                                    m_transitionDestinations;
         NGIN::UInt64                                                 m_currentChangeVersion {1};
         NGIN::UInt64                                                 m_previousChangeVersion {0};
         NGIN::UInt64                                                 m_schemaGeneration {1};

@@ -222,3 +222,90 @@ TEST_CASE("A failed step leaves committed clocks inspectable",
     CHECK(simulation.LastStepResult().SimulationTick == 1U);
     CHECK(simulation.LastStepResult().ChangeVersion == 3U);
 }
+
+TEST_CASE("Rolling diagnostics are bounded owning snapshots",
+          "[ECS][Simulation][Diagnostics]")
+{
+    NGIN::ECS::Simulation simulation {NGIN::ECS::SimulationConfig {
+        .Diagnostics = {
+            .Mode = NGIN::ECS::DiagnosticsMode::Rolling,
+            .HistoryLength = 2,
+        },
+        .FixedDeltaTime = 0.0,
+    }};
+    (void)simulation.Schedule(NGIN::ECS::Update).System("Measured", [] {});
+
+    (void)simulation.Step({.DeltaTime = 0.0});
+    (void)simulation.Step({.DeltaTime = 0.0});
+    (void)simulation.Step({.DeltaTime = 0.0});
+
+    REQUIRE(simulation.Profiles().Size() == 2U);
+    REQUIRE(simulation.LastFrameProfile() != nullptr);
+    CHECK(simulation.LastFrameProfile()->FrameIndex == 3U);
+    REQUIRE_FALSE(simulation.LastFrameProfile()->Schedules.empty());
+    CHECK(simulation.LastFrameProfile()->Schedules.back().Name == "PostUpdate");
+    const auto& updateProfile =
+        simulation.LastFrameProfile()->Schedules[0];
+    REQUIRE_FALSE(updateProfile.Stages.empty());
+    REQUIRE_FALSE(updateProfile.Stages[0].Systems.empty());
+    CHECK(updateProfile.Stages[0].Systems[0].Name == "Measured");
+    CHECK_FALSE(updateProfile.Stages[0].Systems[0].Failed);
+    const auto trace = simulation.ExportChromeTrace();
+    CHECK(trace.find("\"schemaVersion\":1") != std::string::npos);
+    CHECK(trace.find("Measured") != std::string::npos);
+}
+
+TEST_CASE("Disabled diagnostics retain no frame history",
+          "[ECS][Simulation][Diagnostics]")
+{
+    NGIN::ECS::Simulation simulation {
+        NGIN::ECS::SimulationConfig {.FixedDeltaTime = 0.0}};
+    (void)simulation.Schedule(NGIN::ECS::Update).System("Unmeasured", [] {});
+    (void)simulation.Step({.DeltaTime = 0.0});
+    CHECK(simulation.Profiles().Size() == 0U);
+    CHECK(simulation.LastFrameProfile() == nullptr);
+}
+
+TEST_CASE("Chrome Trace export escapes names and respects its event cap",
+          "[ECS][Simulation][Diagnostics][Trace]")
+{
+    NGIN::ECS::ProfileHistory history {1};
+    NGIN::ECS::FrameProfile frame;
+    frame.DurationNanoseconds = 1'000;
+    NGIN::ECS::ScheduleProfile schedule;
+    schedule.Name = "Update\n\"quoted\"";
+    schedule.DurationNanoseconds = 500;
+    frame.Schedules.push_back(std::move(schedule));
+    history.Push(std::move(frame));
+
+    const auto trace = NGIN::ECS::ChromeTraceJson(history, 2);
+    CHECK(trace.find("\"traceEvents\":[") != std::string::npos);
+    CHECK(trace.find("Update\\n\\\"quoted\\\"") != std::string::npos);
+    CHECK(trace.find("\"cat\":\"ecs.frame\"") != std::string::npos);
+    CHECK(trace.find("\"cat\":\"ecs.schedule\"") != std::string::npos);
+    CHECK(trace.find("ecs.system") == std::string::npos);
+}
+
+TEST_CASE("Failed frames retain diagnostic failure state",
+          "[ECS][Simulation][Diagnostics][Failure]")
+{
+    NGIN::ECS::Simulation simulation {NGIN::ECS::SimulationConfig {
+        .Diagnostics = {
+            .Mode = NGIN::ECS::DiagnosticsMode::Rolling,
+            .HistoryLength = 2,
+        },
+        .FixedDeltaTime = 0.0,
+    }};
+    (void)simulation.Schedule(NGIN::ECS::Update).System("Fail", [] {
+        throw std::runtime_error("profiled failure");
+    });
+
+    CHECK_THROWS_AS(simulation.Step({.DeltaTime = 0.0}), std::runtime_error);
+    REQUIRE(simulation.LastFrameProfile() != nullptr);
+    REQUIRE_FALSE(simulation.LastFrameProfile()->Schedules.empty());
+    const auto& failedSchedule =
+        simulation.LastFrameProfile()->Schedules.back();
+    REQUIRE_FALSE(failedSchedule.Stages.empty());
+    REQUIRE_FALSE(failedSchedule.Stages[0].Systems.empty());
+    CHECK(failedSchedule.Stages[0].Systems[0].Failed);
+}

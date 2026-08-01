@@ -94,29 +94,34 @@ marks mutable access changed and migrates rows between archetypes; EnTT mutable
 references do not perform the same tracking, and add/remove updates sparse
 sets. The benchmark compares normal public operations, not isolated internals.
 
-## 0.3.0 Reference Run
+## 0.4.0 Reference Run
 
 An indicative Windows 11, Clang 22.1.8, Release run on 2026-08-01 produced the
 following ratios at 262,144 entities. Lower time wins.
 
-| Scenario | NGIN.ECS versus EnTT view |
-| --- | ---: |
-| rare conjunction | 44.4× faster |
-| excluding a 95% majority | 23.1× faster |
-| overlapping queries | 3.98× faster |
-| wide-archetype destruction | 1.66× faster |
-| fragmented movement | 1.37× faster |
-| wide-component iteration | 1.18× faster |
-| mixed seven-system update | 1.12× faster |
-| two-component lookup | 1.42× slower |
-| two-component creation | 3.42× slower |
-| add/remove transition | 48.0× slower |
+| Scenario | NGIN.ECS ns/op | Versus EnTT view |
+| --- | ---: | ---: |
+| rare conjunction | 0.63 | 31.0× faster |
+| excluding a 95% majority | 1.03 | 31.4× faster |
+| overlapping queries | 0.77 | 3.64× faster |
+| mixed seven-system update | 1.16 | 1.34× faster |
+| fragmented movement | 1.20 | 1.17× faster |
+| wide-component iteration | 6.69 | 1.14× faster |
+| wide-archetype destruction | 84.95 | 1.34× faster |
+| two-component lookup | 3.95 | 1.38× slower |
+| two-component creation | 67.31 | 2.32× slower |
+| add/remove transition | 33.49 | 5.10× slower |
 
-The useful conclusion is about shape, not trophies: stable and selective
-archetype queries are strong; frequent structural transitions remain the clear
-tradeoff against sparse-set storage. Specialized EnTT owning-group results stay
-visible in the output for workloads that can use them.
+This was a 15-sample Windows 11, Clang 22.1.8, `-O3` run at 262,144 entities.
+The add/remove result improved by roughly 10× from the first 0.4 baseline after
+transition caching and reusable empty chunks. Specialized EnTT owning-group
+results stay visible in the raw output for workloads that can use them.
 
-In the accompanying Debug regression run, batch spawn was roughly four times
-faster than repeated individual spawn. Treat every figure here as a reference
-for reproducing the test—not a promise for unrelated hardware.
+The native benchmark also exercises persistent chunk parallelism. On the same
+machine, eight workers reduced the formal 262,144-row, 64-frame memory batch
+from 22.5 ms to 4.44 ms (5.08×). The 100,000-row compute-heavy loop fell from
+57.9 ms to 7.97 ms (7.26×). A 1,024-row workload selected the serial fallback
+and stayed within the serial reference time.
+
+Treat every figure here as a reference for reproducing the test—not a promise
+for unrelated hardware.

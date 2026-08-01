@@ -1,4 +1,5 @@
 #include <NGIN/ECS/Commands.hpp>
+#include <NGIN/ECS/Diagnostics.hpp>
 #include <NGIN/ECS/Entity.hpp>
 #include <NGIN/ECS/Query.hpp>
 #include <NGIN/ECS/Schedule.hpp>

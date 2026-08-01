@@ -3,8 +3,11 @@
 #include <NGIN/ECS/Schedule.hpp>
 
 #include <cmath>
+#include <chrono>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -53,6 +56,8 @@ namespace NGIN::ECS
     struct SimulationConfig
     {
         ExecutionMode Execution {ExecutionMode::Serial};
+        NGIN::UIntSize ParallelWorkerCount {0};
+        DiagnosticsConfig Diagnostics {};
         double        FixedDeltaTime {1.0 / 60.0};
         NGIN::UIntSize MaxFixedStepsPerFrame {8};
     };
@@ -72,7 +77,8 @@ namespace NGIN::ECS
     {
     public:
         explicit Simulation(SimulationConfig config = {})
-            : m_config(config)
+            : m_config(config),
+              m_profiles(config.Diagnostics.HistoryLength)
         {
             if (!std::isfinite(config.FixedDeltaTime) || config.FixedDeltaTime < 0.0)
             {
@@ -84,16 +90,23 @@ namespace NGIN::ECS
                 throw std::invalid_argument(
                     "Simulation must permit at least one fixed step per frame.");
             }
+            if (config.Diagnostics.TraceEventCapacity == 0)
+            {
+                throw std::invalid_argument(
+                    "Simulation trace event capacity must be non-zero.");
+            }
             switch (config.Execution)
             {
             case ExecutionMode::Serial:
                 m_executor = std::make_unique<SerialExecutor>();
                 break;
             case ExecutionMode::Parallel:
-                m_executor = std::make_unique<ParallelExecutor>();
+                m_executor = std::make_unique<ParallelExecutor>(
+                    config.ParallelWorkerCount);
                 break;
             case ExecutionMode::DeterministicParallel:
-                m_executor = std::make_unique<DeterministicParallelExecutor>();
+                m_executor = std::make_unique<DeterministicParallelExecutor>(
+                    config.ParallelWorkerCount);
                 break;
             }
             AddSchedule(Startup, "Startup");
@@ -141,6 +154,22 @@ namespace NGIN::ECS
         void Despawn(EntityId entity)
         {
             m_world.Despawn(entity);
+        }
+
+        void DespawnBatch(std::span<const EntityId> entities)
+        {
+            m_world.DespawnBatch(entities);
+        }
+
+        void ReserveEntities(NGIN::UIntSize capacity)
+        {
+            m_world.ReserveEntities(capacity);
+        }
+
+        template<typename... Components>
+        void ReserveArchetype(NGIN::UIntSize capacity)
+        {
+            m_world.template ReserveArchetype<Components...>(capacity);
         }
 
         template<typename Component>
@@ -264,6 +293,23 @@ namespace NGIN::ECS
             return m_lastStepResult;
         }
 
+        [[nodiscard]] const ProfileHistory& Profiles() const noexcept
+        {
+            return m_profiles;
+        }
+
+        [[nodiscard]] const FrameProfile* LastFrameProfile() const noexcept
+        {
+            return m_profiles.Last();
+        }
+
+        [[nodiscard]] std::string ExportChromeTrace() const
+        {
+            return ChromeTraceJson(
+                m_profiles,
+                m_config.Diagnostics.TraceEventCapacity);
+        }
+
         [[nodiscard]] StepResult Step(FrameInfo frame)
         {
             if (!std::isfinite(frame.DeltaTime) || frame.DeltaTime < 0.0)
@@ -272,8 +318,23 @@ namespace NGIN::ECS
                     "Simulation frame delta time must be finite and non-negative.");
             }
 
+            const bool profiling =
+                m_config.Diagnostics.Mode != DiagnosticsMode::Disabled;
+            const auto profileStarted = profiling
+                ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point {};
+
             ++m_frameIndex;
             frame.FrameIndex = m_frameIndex;
+            if (profiling)
+            {
+                m_activeProfile.emplace();
+                m_activeProfile->FrameIndex = m_frameIndex;
+                m_activeProfile->TimestampNanoseconds =
+                    static_cast<NGIN::UInt64>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            profileStarted.time_since_epoch()).count());
+            }
             StepResult result {};
             result.FrameIndex = m_frameIndex;
             result.SimulationTick = m_simulationTick;
@@ -337,6 +398,10 @@ namespace NGIN::ECS
             result.SimulationTick = m_simulationTick;
             result.ChangeVersion = m_world.CurrentChangeVersion();
             m_lastStepResult = result;
+            if (profiling)
+            {
+                FinishActiveProfile(result);
+            }
             return result;
         }
 
@@ -424,11 +489,39 @@ namespace NGIN::ECS
                 .IsFixedStep = entry.Frequency == ScheduleFrequency::FixedStep,
                 .Resources = &m_resources,
                 .Events = &m_events,
+                .Diagnostics = m_config.Diagnostics.Mode,
             };
             result.SimulationTick = m_simulationTick;
             result.ChangeVersion = m_world.CurrentChangeVersion();
             m_lastStepResult = result;
-            auto run = EntryFor(entry.Label).Get().Run(m_world, *m_executor, context);
+            RunResult run {};
+            try
+            {
+                run = EntryFor(entry.Label).Get().Run(
+                    m_world,
+                    *m_executor,
+                    context);
+            }
+            catch (...)
+            {
+                if (m_activeProfile)
+                {
+                    m_activeProfile->Schedules.push_back(
+                        EntryFor(entry.Label).Get().CaptureProfile(
+                            m_executor->WorkerCount()));
+                    result.SimulationTick = m_simulationTick;
+                    result.ChangeVersion = m_world.CurrentChangeVersion();
+                    m_lastStepResult = result;
+                    FinishActiveProfile(result);
+                }
+                throw;
+            }
+            if (m_activeProfile)
+            {
+                m_activeProfile->Schedules.push_back(
+                    EntryFor(entry.Label).Get().CaptureProfile(
+                        m_executor->WorkerCount()));
+            }
             ++result.SchedulesRun;
             result.SystemsCompleted += run.SystemsCompleted;
             result.CommandsApplied += run.CommandsApplied;
@@ -437,7 +530,27 @@ namespace NGIN::ECS
             m_lastStepResult = result;
         }
 
+        void FinishActiveProfile(const StepResult& result)
+        {
+            if (!m_activeProfile)
+            {
+                return;
+            }
+            const auto now = static_cast<NGIN::UInt64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            m_activeProfile->SimulationTick = result.SimulationTick;
+            m_activeProfile->ChangeVersion = result.ChangeVersion;
+            m_activeProfile->DurationNanoseconds =
+                now - m_activeProfile->TimestampNanoseconds;
+            m_profiles.Push(std::move(*m_activeProfile));
+            m_activeProfile.reset();
+        }
+
         SimulationConfig                m_config {};
+        ProfileHistory                  m_profiles;
+        std::optional<FrameProfile>     m_activeProfile;
         World                           m_world;
         detail::ResourceStore           m_resources;
         detail::EventStore              m_events;

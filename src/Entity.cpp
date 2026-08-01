@@ -1,7 +1,22 @@
 #include <NGIN/ECS/Entity.hpp>
 
+#include <stdexcept>
+
 namespace NGIN::ECS
 {
+    void EntityAllocator::Reserve(NGIN::UIntSize capacity)
+    {
+        constexpr auto maximumCapacity =
+            static_cast<NGIN::UInt64>(detail::kEntityIndexMask) + 1ULL;
+        if (capacity > maximumCapacity)
+        {
+            throw std::length_error("Entity allocator reservation exceeds EntityId capacity.");
+        }
+        m_generations.Reserve(capacity);
+        m_states.Reserve(capacity);
+        m_freeList.Reserve(capacity);
+    }
+
     EntityId EntityAllocator::Create()
     {
         if (m_freeList.Size() > 0)

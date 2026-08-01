@@ -94,6 +94,8 @@ namespace NGIN::ECS
         [[nodiscard]] bool      IsAlive(EntityId id) const noexcept;
         [[nodiscard]] NGIN::UInt64 AliveCount() const noexcept { return m_aliveCount; }
 
+        void Reserve(NGIN::UIntSize capacity);
+
         void Clear();
 
         [[nodiscard]] NGIN::UInt32 GenerationAtIndex(NGIN::UInt64 index) const noexcept;

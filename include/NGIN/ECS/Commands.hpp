@@ -3,10 +3,11 @@
 #include <NGIN/ECS/Export.hpp>
 #include <NGIN/ECS/World.hpp>
 #include <NGIN/Containers/Vector.hpp>
-#include <NGIN/Memory/SystemAllocator.hpp>
 
+#include <array>
 #include <cstddef>
 #include <limits>
+#include <memory_resource>
 #include <new>
 #include <stdexcept>
 #include <tuple>
@@ -140,6 +141,7 @@ namespace NGIN::ECS
             }
             m_records.Clear();
             InvalidateDeferredEntities();
+            m_arena.release();
             m_clearing = false;
         }
 
@@ -170,6 +172,7 @@ namespace NGIN::ECS
                 }
                 m_records.Clear();
                 InvalidateDeferredEntities();
+                m_arena.release();
                 m_flushing = false;
                 world.EndCommandApplication();
                 throw;
@@ -177,6 +180,7 @@ namespace NGIN::ECS
 
             m_records.Clear();
             InvalidateDeferredEntities();
+            m_arena.release();
             m_flushing = false;
             world.EndCommandApplication();
         }
@@ -184,6 +188,17 @@ namespace NGIN::ECS
         [[nodiscard]] NGIN::UIntSize Size() const noexcept
         {
             return m_records.Size();
+        }
+
+        void Reserve(NGIN::UIntSize operationCount)
+        {
+            if (m_flushing || m_clearing)
+            {
+                throw std::logic_error(
+                    "Commands cannot be reserved while flushing or clearing.");
+            }
+            m_records.Reserve(operationCount);
+            m_deferredEntities.Reserve(operationCount);
         }
 
     private:
@@ -200,8 +215,6 @@ namespace NGIN::ECS
         struct Record
         {
             void*          Payload {nullptr};
-            NGIN::UIntSize Size {0};
-            NGIN::UIntSize Alignment {1};
             ApplyFn        Apply {nullptr};
             DestroyFn      Destroy {nullptr};
         };
@@ -282,11 +295,7 @@ namespace NGIN::ECS
                 throw std::logic_error("Commands cannot record operations while flushing or clearing.");
             }
 
-            void* payload = m_allocator.Allocate(sizeof(Operation), alignof(Operation));
-            if (!payload)
-            {
-                throw std::bad_alloc();
-            }
+            void* payload = m_arena.allocate(sizeof(Operation), alignof(Operation));
 
             try
             {
@@ -294,14 +303,11 @@ namespace NGIN::ECS
             }
             catch (...)
             {
-                m_allocator.Deallocate(payload, sizeof(Operation), alignof(Operation));
                 throw;
             }
 
             Record record {
                 .Payload = payload,
-                .Size = sizeof(Operation),
-                .Alignment = alignof(Operation),
                 .Apply = &OperationInvoker<Operation>::Apply,
                 .Destroy = &DestroyPayload<Operation>,
             };
@@ -392,7 +398,6 @@ namespace NGIN::ECS
                 return;
             }
             record.Destroy(record.Payload);
-            m_allocator.Deallocate(record.Payload, record.Size, record.Alignment);
             record.Payload = nullptr;
         }
 
@@ -409,7 +414,10 @@ namespace NGIN::ECS
             }
         }
 
-        NGIN::Memory::SystemAllocator        m_allocator {};
+        std::array<std::byte, 4096>           m_inlineStorage {};
+        std::pmr::monotonic_buffer_resource  m_arena {
+            m_inlineStorage.data(),
+            m_inlineStorage.size()};
         NGIN::Containers::Vector<Record>     m_records;
         NGIN::Containers::Vector<EntityId>   m_deferredEntities;
         NGIN::UInt64                         m_generation {1};

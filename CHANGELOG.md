@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.4.0 - 2026-08-01
+
+Performance, parallelism, and profiling release. The 0.3 simulation and
+scheduling model remains the normal authoring path.
+
+### Added
+
+- Entity and archetype reservation, batch despawn, and reusable structural
+  capacity for large population changes.
+- Persistent worker pools and explicit per-system
+  `IterationPolicy::ParallelChunks` with a serial small-work fallback.
+- Configurable simulation worker counts and query run statistics.
+- Disabled, bounded rolling, and trace diagnostics with owning frame profiles
+  and capped Chrome Trace JSON export.
+- Release benchmark metadata, noise reporting, dense workloads, parallel
+  scaling cases, and diagnostics overhead cases.
+
+### Changed
+
+- Entity lookup caches storage locations and typed creation reuses signatures.
+- Structural transitions cache destination archetypes, reuse empty chunks, and
+  bulk-copy trivially copyable component storage.
+- Dense query plans cache component-column bindings per matching archetype.
+- Deferred commands use inline monotonic payload storage before falling back to
+  the configured allocator.
+- Standalone and NGIN package versions now target 0.4.x consumers.
+
+### Compatibility
+
+Existing 0.3 simulation ownership, schedule authoring, serial behavior, change
+detection, command ordering, and deterministic execution remain supported.
+Chunk-parallel execution and retained diagnostics are opt-in.
+
 ## 0.3.0 - 2026-08-01
 
 Breaking simulation and scheduling redesign.

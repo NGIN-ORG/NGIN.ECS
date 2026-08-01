@@ -6,8 +6,11 @@
 #include <NGIN/ECS/Schedule.hpp>
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -329,6 +332,8 @@ TEST_CASE("Parallel failure discards stage commands and reports committed peers"
     NGIN::ECS::World world;
     NGIN::ECS::Schedule schedule;
     NGIN::ECS::ParallelExecutor executor;
+    std::atomic<int> peerRuns {0};
+    (void)schedule.System("EligiblePeer", [&] { ++peerRuns; });
     (void)schedule.System("CommandsThenFail", [](NGIN::ECS::Commands& commands) {
         (void)commands.Spawn(Tag {});
         throw std::runtime_error("parallel failure");
@@ -338,6 +343,25 @@ TEST_CASE("Parallel failure discards stage commands and reports committed peers"
         schedule.Run(world, executor, AdvanceContext(world)),
         NGIN::ECS::ExecutionError);
     CHECK(world.AliveCount() == 0U);
+    CHECK(peerRuns.load() == 1);
+}
+
+TEST_CASE("Parallel stage waits for every eligible peer after failure",
+          "[ECS][Schedule][Parallel][Failure]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::ParallelExecutor executor {2};
+    std::atomic<int> peerRuns {0};
+    (void)schedule.System("Fail", [] {
+        throw std::runtime_error("parallel failure");
+    });
+    (void)schedule.System("Peer", [&] { ++peerRuns; });
+
+    CHECK_THROWS_AS(
+        schedule.Run(world, executor, AdvanceContext(world)),
+        NGIN::ECS::ExecutionError);
+    CHECK(peerRuns.load() == 1);
 }
 
 TEST_CASE("Main-thread systems use the caller lane", "[ECS][Schedule][Parallel]")
@@ -354,4 +378,95 @@ TEST_CASE("Main-thread systems use the caller lane", "[ECS][Schedule][Parallel]"
     (void)schedule.Run(world, executor, AdvanceContext(world));
     CHECK(observed == caller);
     CHECK(schedule.SystemRequiresMainThread(system));
+}
+
+TEST_CASE("ParallelChunks updates disjoint chunks through persistent workers",
+          "[ECS][Schedule][ParallelChunks]")
+{
+    NGIN::ECS::World world;
+    world.ReserveEntities(100000);
+    world.ReserveArchetype<A>(100000);
+    const auto entities = world.SpawnBatch(100000, A {1});
+    NGIN::ECS::Schedule schedule;
+    const auto update = schedule.Each("Update", [](A& value) {
+        value.Value = value.Value * 3 + 1;
+    });
+    schedule.SetIterationPolicy(
+        update,
+        NGIN::ECS::IterationPolicy::ParallelChunks,
+        1);
+    NGIN::ECS::ParallelExecutor executor {4};
+
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    REQUIRE(executor.WorkerCount() == 4U);
+    CHECK(schedule.SystemIterationPolicy(update) ==
+          NGIN::ECS::IterationPolicy::ParallelChunks);
+    CHECK(world.Get<A>(entities[0]).Value == 4);
+    CHECK(world.Get<A>(entities[50000]).Value == 4);
+    CHECK(world.Get<A>(entities[99999]).Value == 4);
+}
+
+TEST_CASE("Parallel executor reuses its worker threads between runs",
+          "[ECS][Schedule][Parallel][Persistent]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::ParallelExecutor executor {2};
+    std::barrier rendezvous {2};
+    std::mutex mutex;
+    std::set<std::thread::id> firstRun;
+    std::set<std::thread::id> secondRun;
+    std::atomic<int> run {0};
+    const auto work = [&] {
+        const auto thread = std::this_thread::get_id();
+        rendezvous.arrive_and_wait();
+        std::lock_guard lock(mutex);
+        (run.load() == 0 ? firstRun : secondRun).insert(thread);
+    };
+    (void)schedule.System("One", work);
+    (void)schedule.System("Two", work);
+
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    run.store(1);
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    CHECK(firstRun.size() == 2U);
+    CHECK(secondRun == firstRun);
+}
+
+TEST_CASE("Only Each systems accept ParallelChunks",
+          "[ECS][Schedule][ParallelChunks]")
+{
+    NGIN::ECS::Schedule schedule;
+    const auto ordinary = schedule.System("Ordinary", [] {});
+    CHECK_THROWS_AS(
+        schedule.SetIterationPolicy(
+            ordinary,
+            NGIN::ECS::IterationPolicy::ParallelChunks),
+        std::invalid_argument);
+}
+
+TEST_CASE("Deterministic parallel merge is stable for one thousand runs",
+          "[ECS][Schedule][Parallel][Determinism]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::DeterministicParallelExecutor executor {4};
+    (void)schedule.System("First", [](NGIN::ECS::Commands& commands) {
+        (void)commands.Spawn(A {1});
+    });
+    (void)schedule.System("Second", [](NGIN::ECS::Commands& commands) {
+        (void)commands.Spawn(A {2});
+    });
+    for (int run = 0; run < 1000; ++run)
+    {
+        (void)schedule.Run(world, executor, AdvanceContext(world));
+    }
+
+    NGIN::UIntSize index = 0;
+    NGIN::ECS::Query<NGIN::ECS::Read<A>> query {world};
+    query.ForEach([&](auto row) {
+        CHECK(row.template Get<A>().Value == (index % 2U == 0U ? 1 : 2));
+        ++index;
+    });
+    CHECK(index == 2000U);
 }

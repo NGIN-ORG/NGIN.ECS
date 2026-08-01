@@ -341,6 +341,10 @@ namespace
                         ? 0.0
                         : static_cast<double>(record.MedianNanoseconds) /
                                   static_cast<double>(record.Operations);
+        const bool noisy = record.MedianNanoseconds > 0 &&
+                static_cast<double>(record.P90Nanoseconds -
+                                    record.MinimumNanoseconds) /
+                        static_cast<double>(record.MedianNanoseconds) > 0.15;
 
         std::cout << "{\"type\":\"benchmark\",\"library\":\""
                   << record.Library << "\",\"scenario\":\""
@@ -350,7 +354,8 @@ namespace
                   << record.MinimumNanoseconds << ",\"median_ns\":"
                   << record.MedianNanoseconds << ",\"p90_ns\":"
                   << record.P90Nanoseconds << ",\"ns_per_operation\":"
-                  << nanosecondsPerOperation << ",\"checksum\":"
+                  << nanosecondsPerOperation << ",\"noisy\":"
+                  << (noisy ? "true" : "false") << ",\"checksum\":"
                   << record.Checksum << "}\n";
     }
 
@@ -1834,7 +1839,7 @@ int main(int argc, char** argv)
                   << config.WarmupRuns << " warmup and "
                   << config.MeasuredRuns << " measured runs.\n"
                   << "{\"type\":\"metadata\",\"schema\":1,"
-                     "\"ngin_ecs_version\":\"0.3.0\","
+                     "\"ngin_ecs_version\":\"0.4.0\","
                      "\"entt_version\":\""
                   << ENTT_VERSION << "\",\"warmup_runs\":"
                   << config.WarmupRuns << ",\"measured_runs\":"

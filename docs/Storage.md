@@ -39,8 +39,18 @@ Existing change versions travel with their components. A newly added component
 gets the current added version.
 
 Removal uses swap removal: the last row may move into the hole. Entity
-locations and all component/version columns move together. Empty chunks are
-removed.
+locations and all component/version columns move together. Excess empty chunks
+are removed, while each used archetype retains one empty chunk for fast reuse.
+
+Reserve predictable capacity before a loading spike:
+
+```cpp
+world.ReserveEntities(250'000);
+world.ReserveArchetype<Position, Velocity>(250'000);
+```
+
+Reserved chunks stay allocated after despawn so the next population can reuse
+them. `World::Clear` releases all archetypes and reservations.
 
 If destination construction throws, completed destination columns are rolled
 back and the source row remains valid. The [component requirements](ComponentRequirements.md)

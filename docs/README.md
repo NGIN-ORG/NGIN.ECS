@@ -19,6 +19,7 @@ are doing.
 | spawn or change entities from a system | [Deferred commands](Commands.md) |
 | react only to new or modified data | [Change detection](ChangeDetection.md) |
 | understand references, failures, or threads | [Safety rules](ErrorsAndThreading.md) |
+| profile a slow frame or parallel system | [Simulation](Simulation.md#frame-profiling) |
 | diagnose a component type error | [Component requirements](ComponentRequirements.md) |
 
 ## I Need Reference Material
@@ -36,5 +37,6 @@ Most programs can include the complete public surface with:
 ```
 
 Focused public headers include `World.hpp`, `Query.hpp`, `Commands.hpp`,
-`Schedule.hpp`, `Simulation.hpp`, and `SystemParameters.hpp`. Do not include
+`Schedule.hpp`, `Simulation.hpp`, `Diagnostics.hpp`, and
+`SystemParameters.hpp`. Do not include
 headers under `NGIN/ECS/Detail` directly.

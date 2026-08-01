@@ -38,6 +38,9 @@ See [Simulation](Simulation.md).
 EntityId Spawn(Cs&&... components);
 Vector<EntityId> SpawnBatch(count, const Cs&... prototypes);
 void Despawn(EntityId);
+void DespawnBatch(span<const EntityId>);
+void ReserveEntities(count);
+void ReserveArchetype<Components...>(count);
 bool IsAlive(EntityId) const;
 UInt64 AliveCount() const;
 void Clear();
@@ -97,6 +100,7 @@ commands.Add<T>(entityOrPending, value);
 commands.Remove<T>(entityOrPending);
 commands.Set<T>(entityOrPending, value);
 commands.Size();
+commands.Reserve(operationCount);
 commands.Clear();
 commands.Flush(world); // manual ownership only
 ```
@@ -115,6 +119,7 @@ schedule.Before(a, b);
 schedule.After(b, a);
 schedule.RunIf(a, condition);
 schedule.SetRunCondition(condition);
+schedule.SetIterationPolicy(a, IterationPolicy::ParallelChunks, minimumRows);
 schedule.Build();
 ```
 
@@ -161,6 +166,10 @@ schedule.DiagnosticsJson(); // schema version 1
 schedule.DiagnosticsDot();
 ```
 
+For bounded runtime profiles, configure `SimulationConfig::Diagnostics`, then
+read `Profiles()` or `LastFrameProfile()`. `ExportChromeTrace()` emits Chrome
+Trace JSON schema version 1.
+
 ## Headers
 
 Use `<NGIN/ECS/ECS.hpp>` for everything. Supported focused headers include:
@@ -170,6 +179,7 @@ Entity.hpp                 Query.hpp
 World.hpp                  Commands.hpp
 Schedule.hpp               Simulation.hpp
 SystemParameters.hpp       TypeRegistry.hpp
+Diagnostics.hpp
 ```
 
 `NGIN/ECS/Detail/*` is private implementation surface.

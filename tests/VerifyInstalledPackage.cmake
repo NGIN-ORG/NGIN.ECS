@@ -38,10 +38,12 @@ set(_required_install_files
   "${_prefix}/include/NGIN/ECS/World.hpp"
   "${_prefix}/include/NGIN/ECS/Query.hpp"
   "${_prefix}/include/NGIN/ECS/Commands.hpp"
+  "${_prefix}/include/NGIN/ECS/Diagnostics.hpp"
   "${_prefix}/include/NGIN/ECS/Schedule.hpp"
   "${_prefix}/include/NGIN/ECS/Simulation.hpp"
   "${_prefix}/include/NGIN/ECS/SystemParameters.hpp"
   "${_prefix}/include/NGIN/ECS/Detail/Archetype.hpp"
+  "${_prefix}/include/NGIN/ECS/Detail/WorkerPool.hpp"
   "${_prefix}/lib/cmake/NGINECS/NGINECSConfig.cmake"
   "${_prefix}/lib/cmake/NGINECS/NGINECSTargets.cmake"
 )
@@ -64,6 +66,8 @@ endif()
 file(READ "${_install_manifest}" _manifest)
 foreach(_manifest_entry IN ITEMS
     "include/NGIN/ECS/ECS.hpp"
+    "include/NGIN/ECS/Diagnostics.hpp"
+    "include/NGIN/ECS/Detail/WorkerPool.hpp"
     "lib/cmake/NGINECS/NGINECSConfig.cmake"
     "lib/cmake/NGINECS/NGINECSTargets.cmake")
   if(NOT _manifest MATCHES "${_manifest_entry}")
@@ -128,7 +132,7 @@ execute_process(
     -G "${ECS_GENERATOR}"
     "-DCMAKE_PREFIX_PATH=${_prefix}"
     "-DCMAKE_BUILD_TYPE=${ECS_BUILD_CONFIG}"
-    "-DNGIN_ECS_REQUESTED_VERSION=0.4"
+    "-DNGIN_ECS_REQUESTED_VERSION=0.5"
     ${_dependency_argument}
   RESULT_VARIABLE _incompatible_result
   OUTPUT_VARIABLE _incompatible_output
@@ -136,6 +140,6 @@ execute_process(
 )
 if(_incompatible_result EQUAL 0)
   message(FATAL_ERROR
-    "NGIN.ECS 0.3.0 incorrectly accepted an incompatible 0.4 package request:\n"
+    "NGIN.ECS 0.4.0 incorrectly accepted an incompatible 0.5 package request:\n"
     "${_incompatible_output}\n${_incompatible_error}")
 endif()
