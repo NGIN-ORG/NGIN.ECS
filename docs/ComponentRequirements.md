@@ -1,19 +1,26 @@
 # Component Requirements
 
-A component is a normal, unqualified C++ object type. No base class,
-registration macro, or default constructor is required.
+Most ordinary C++ value types work as components. They need no base class,
+macro, reflection metadata, or default constructor.
 
-At compile time, `NGIN.ECS` requires:
+```cpp
+struct Name
+{
+    explicit Name(std::string value) : Value(std::move(value)) {}
+    std::string Value;
+};
+```
+
+## The Short Version
+
+A component must be:
 
 - an object type;
-- a `noexcept` destructor;
-- move construction or copy construction;
-- safe relocation through the NGIN bitwise-relocation trait, a `noexcept`
-  move constructor, or a `noexcept` copy constructor.
+- destructible without throwing;
+- move-constructible or copy-constructible; and
+- safely relocatable by a bitwise move, a `noexcept` move, or a `noexcept` copy.
 
-When a move may throw and copying is available, storage transitions prefer the
-copy. A move-only component therefore needs a `noexcept` move constructor.
-Unsupported transition types fail where their metadata is instantiated.
+Move-only components should therefore have a non-throwing move constructor:
 
 ```cpp
 struct MoveOnly
@@ -24,19 +31,33 @@ struct MoveOnly
 };
 ```
 
-Empty classes are tags. Tags have presence and change ticks but consume no
-component column storage. Use `With<Tag>`, `Without<Tag>`, `Read<Tag>`, or
-change filters; tags do not support `Write<Tag>` or mutable world access.
+NGIN.ECS prefers copying when moving could throw. Unsupported types fail at
+compile time when their component metadata is first used.
 
-Component cv/ref qualifiers are normalized for type identity. Query terms
-require the unqualified spelling to keep diagnostics and access declarations
-clear. Duplicate spawn components and contradictory query terms are compile
-errors.
+## Tags
 
-Component IDs are process-local implementation keys derived from diagnostic
-type names. They are collision checked inside each world, but they are not
-serialization, network, save-game, or cross-build identifiers.
+An empty class is stored as a tag:
 
-Specializing a bitwise-relocation trait is an advanced promise that raw
-relocation establishes a valid destination and abandons the source without a
-second destruction. An incorrect specialization causes undefined behavior.
+```cpp
+struct Player {};
+struct Sleeping {};
+```
+
+Tags have presence and change versions but no data column. Filter with
+`With<Player>` or `Without<Sleeping>`. Tags may be read for presence, but they
+cannot be queried or acquired for mutable data.
+
+## Type Identity
+
+The unqualified type is the component identity. Query declarations use that
+plain spelling—`Read<Position>`, not `Read<const Position>`.
+
+Component IDs are process-local keys. They are collision-checked inside a
+world, but they are not stable serialization, networking, or save-game IDs.
+
+## Advanced Relocation
+
+Specializing NGIN's bitwise-relocation trait promises that a raw relocation
+creates a valid destination and abandons the source without a second
+destruction. Only make that promise for a type whose invariants you control;
+an incorrect specialization is undefined behavior.

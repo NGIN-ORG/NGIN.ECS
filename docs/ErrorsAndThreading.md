@@ -1,64 +1,81 @@
-# Errors, Invalidation, And Threading
+# Safety Rules And Failure Behavior
 
-## Absence And Preconditions
+NGIN.ECS keeps the common path lightweight by enforcing a few boundaries. If
+you remember the following rules, most lifetime and threading bugs disappear.
 
-Use non-throwing APIs for expected absence:
+## The Five Rules
 
-- `World::IsAlive`
-- `World::Has<T>`
-- `World::TryGet<T>`
-- `World::TryGetMutable<T>`
-- `World::Remove<T>`, which returns `false` when the component is absent
+1. Treat entity IDs as world-local handles.
+2. Do not keep query rows, spans, pointers, or references after the callback.
+3. Use `Commands` for structural changes during systems and queries.
+4. Declare every system read and write through its parameters.
+5. Do not access one world concurrently outside a schedule executor.
 
-Throwing APIs use standard exceptions:
+## Absence Versus Mistakes
 
-- `std::out_of_range` for stale entities, missing required components, and
-  invalid IDs or indices;
-- `std::invalid_argument` for duplicate components, foreign/expired deferred
-  tokens, invalid ordering, and malformed storage requests;
-- `std::logic_error` for active-iteration violations, reentrancy, scheduler
-  cycles, and metadata collisions;
-- allocation and component-construction exceptions propagate.
+Use non-throwing checks when absence is expected:
 
-World component errors identify the operation, diagnostic component name, and
-packed entity value. Internal invariant failures are programming errors, not a
-recoverable control-flow API.
+```cpp
+world.IsAlive(entity);
+world.Has<Health>(entity);
+world.TryGet<Health>(entity);
+world.TryGetMutable<Health>(entity);
+world.Remove<Health>(entity); // false when the component is absent
+```
 
-## State Guarantees
+Required operations such as `Get`, `GetMutable`, `Add`, and `Set` throw standard
+exceptions for stale entities, missing components, duplicates, or invalid
+inputs. Missing resources fail the system run with an actionable message.
 
-- Failed spawn publishes no entity or row.
-- Failed add/remove destination construction leaves the source row valid.
-- Failed replacement leaves the previous component alive.
-- Despawn, compaction, and clear destroy each live component once.
-- A failed command flush leaves its completed prefix applied, destroys the
-  failing and pending payloads once, empties the buffer, and invalidates all
-  deferred tokens.
-- A failed system stops the run. Earlier successful systems retain their
-  successful tick; the failing system does not advance its baseline.
+Ordering cycles and mutation during active iteration are logic errors.
 
-## Invalidation
+## Reference Invalidation
 
-Structural operations are spawn, despawn, add, remove, and clear. They may move
-rows or chunks and invalidate component pointers, references, rows, and chunk
-views. Query views and data obtained from them are valid only during the
-callback and must not be retained.
+Spawn, despawn, add, remove, and clear may move storage. Assume they invalidate
+all pointers, references, rows, chunks, and spans obtained from the world.
 
-Non-structural component writes keep that component address stable for the
-callback. Immediate world mutation is rejected while a query is active.
-Nested read-only queries are supported; a mutable query cannot be nested.
+Query-derived access is always callback-scoped—even if you know the current
+operation does not relocate anything. Store `EntityId` when you need to refer to
+an entity later, then look its component up again.
 
-## World Ownership
+## Query Nesting
 
-An `EntityId` belongs to the world that created it. Its packed value contains
-only an index and generation, not a world identifier. Passing it to a different
-world is invalid usage and is not guaranteed to be detected.
-
-`DeferredEntity` belongs to one active `Commands` buffer generation. It expires
-after clear, successful flush, or failed flush.
+Read-only queries may be nested. A mutable query cannot begin while another
+query is active. Direct structural mutation is rejected during any active
+query.
 
 ## Threading
 
-`World`, `Query`, `Commands`, and `Scheduler` are single-threaded in 0.2.x.
-Do not read or mutate one world concurrently, even through separate queries.
-External synchronization may transfer exclusive ownership between threads.
-Parallel stage execution is not implemented.
+Direct concurrent access to one `World` is unsupported. Parallel executors are
+the safe parallel entry point: they use the schedule's declared component,
+resource, and event access to run only non-conflicting systems together.
+
+Do not hide world access in globals, capture undeclared component references,
+or retain system parameters after invocation. The scheduler cannot protect
+access it cannot see.
+
+Use `MainThreadSystem` for caller-thread APIs such as many render or windowing
+backends. Use `ExclusiveSystem` when a task genuinely needs unrestricted world
+access.
+
+## What Commits When Work Fails?
+
+NGIN.ECS does not roll a frame back.
+
+- In serial mode, a failed system stops later systems.
+- In a parallel stage, already-running peers finish.
+- Successful direct component writes remain committed.
+- Successful systems advance their change baselines.
+- Every unflushed command buffer in a failed parallel stage is discarded.
+- `ExecutionError::Committed` reports completed systems, applied commands, and
+  the change version.
+- `Simulation::LastStepResult()` reports clocks and work committed before a
+  failed step escaped.
+
+A direct `Commands::Flush` has its own
+[completed-prefix guarantee](Commands.md#if-a-command-fails).
+
+Parallel execution can make the relative timing of independent systems
+observable. Deterministic-parallel mode stabilizes scheduling choices and
+deferred-command merge order, but cross-platform floating-point identity is not
+promised.

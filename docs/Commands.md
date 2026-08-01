@@ -1,58 +1,83 @@
-# Deferred Commands
+# Change Entities Safely With Commands
 
-`Commands` records structural work without mutating active query storage.
-Buffers are non-copyable and non-movable.
+Queries rely on stable storage while they iterate. Spawning, despawning, adding,
+or removing components could move that storage, so systems record those changes
+in `Commands` and apply them at the next schedule barrier.
 
-## Recording
+## The Common Pattern
 
 ```cpp
-NGIN::ECS::Commands commands;
+schedule.System(
+    "Remove dead enemies",
+    [](Query<With<Enemy>, Read<Health>>& enemies,
+       Commands& commands) {
+        enemies.ForEach([&](auto row) {
+            if (row.template Get<Health>().Value <= 0)
+            {
+                commands.Despawn(row.Entity());
+            }
+        });
+    });
+```
 
+The schedule owns the command buffer and flushes it after the system's stage.
+Never flush it from inside the query callback.
+
+## Available Operations
+
+```cpp
 commands.Despawn(entity);
-commands.Add<Health>(entity, Health {100});
-commands.Set<Position>(entity, Position {2.0f, 3.0f});
+commands.Add<Shield>(entity, Shield {50});
+commands.Set<Position>(entity, Position {4.0f, 2.0f});
 commands.Remove<Velocity>(entity);
 ```
 
-Operations apply in recording order.
+Operations are applied in recording order.
 
-## Deferred Spawn
+## Spawn And Keep Working With The New Entity
+
+The real `EntityId` does not exist until commands are applied. `Spawn` therefore
+returns a temporary `DeferredEntity` token:
 
 ```cpp
-const NGIN::ECS::DeferredEntity pending =
-    commands.Spawn(Position {}, Velocity {});
+const DeferredEntity spark = commands.Spawn(
+    Position {4.0f, 2.0f},
+    Lifetime {0.5f});
 
-commands.Add<Health>(pending, Health {100});
-commands.Set<Position>(pending, Position {4.0f, 5.0f});
+commands.Add<Color>(spark, Color::Gold);
+commands.Set<Lifetime>(spark, Lifetime {1.0f});
+```
+
+The token belongs to that one command buffer. Do not store it, move it to a
+different buffer, or use it after the buffer is cleared or flushed.
+
+## Manual Use
+
+Outside a scheduled system, you may own a buffer directly:
+
+```cpp
+Commands commands;
+commands.Spawn(Position {});
 commands.Flush(world);
 ```
 
-The token belongs to that buffer and generation. It cannot be converted to
-`EntityId`, used with another buffer, or retained after clear/flush. A command
-cannot target a deferred entity before its spawn operation has completed.
+`Clear()` discards pending work without touching the world. Whole-world clear
+is intentionally not a deferred operation; call `World::Clear` when no query is
+active or use an exclusive system.
 
-## Flush
+## If A Command Fails
 
-```cpp
-commands.Flush(world);
-```
+A flush has a completed-prefix guarantee:
 
-Flush applies operations in order and destroys each payload exactly once.
-Payload allocation preserves arbitrary supported alignment and never
-byte-relocates a live operation. Move-only component values are supported.
+- earlier operations stay applied;
+- the failing operation and everything after it are discarded;
+- all remaining payloads are destroyed exactly once;
+- deferred tokens are invalidated;
+- the exception continues to the caller; and
+- the buffer can be reused.
 
-If operation `N` throws:
+This is not a transaction. If your game rule needs all-or-nothing behavior,
+validate the inputs before recording the commands.
 
-1. operations before `N` remain applied;
-2. the failing and remaining payloads are destroyed;
-3. the record list is emptied;
-4. all deferred tokens are invalidated;
-5. the exception propagates.
-
-This is the completed-prefix guarantee. The buffer is reusable after failure.
-Calling `Flush` recursively or recording from operation application is rejected
-with `std::logic_error`.
-
-`Clear()` discards an unflushed buffer and invalidates its tokens without
-touching a world. Whole-world clear is intentionally not a deferred command;
-call `World::Clear` outside iteration or from an exclusive system.
+Move-only component payloads and over-aligned values are supported. Recursive
+flushes and recording new commands while a flush is applying are rejected.

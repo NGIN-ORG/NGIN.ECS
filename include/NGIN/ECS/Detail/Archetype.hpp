@@ -283,6 +283,16 @@ namespace NGIN::ECS
             m_columns[columnIndex].ChangedTicks[row] = tick;
         }
 
+        void SetChangedTickRange(
+            NGIN::UIntSize columnIndex,
+            NGIN::UIntSize firstRow,
+            NGIN::UIntSize count,
+            NGIN::UInt64 tick) noexcept
+        {
+            auto* ticks = m_columns[columnIndex].ChangedTicks + firstRow;
+            std::fill_n(ticks, count, tick);
+        }
+
         [[nodiscard]] NGIN::UIntSize BeginRow(EntityId entityId)
         {
             if (!HasRoom())

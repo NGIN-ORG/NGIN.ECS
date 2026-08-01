@@ -1,8 +1,11 @@
-# Installation And Consumption
+# Installation
 
-## Installed CMake Package
+NGIN.ECS needs CMake 3.20+, a C++23 compiler, and NGIN.Base 0.1.x. Choose one
+of the following setups.
 
-Build and install `NGINBase` first, then install `NGIN.ECS`:
+## Installed Package
+
+Install NGIN.Base first, then NGIN.ECS to the same prefix:
 
 ```sh
 cmake -S path/to/NGIN.ECS -B build/ecs -DCMAKE_INSTALL_PREFIX=/opt/ngin
@@ -10,13 +13,13 @@ cmake --build build/ecs --config Release
 cmake --install build/ecs --config Release
 ```
 
-Point `CMAKE_PREFIX_PATH` at the prefixes containing both packages:
+Consume the exported target:
 
 ```cmake
 cmake_minimum_required(VERSION 3.20)
 project(MyGame LANGUAGES CXX)
 
-find_package(NGINECS 0.2 CONFIG REQUIRED)
+find_package(NGINECS 0.3 CONFIG REQUIRED)
 
 add_executable(MyGame main.cpp)
 target_link_libraries(MyGame PRIVATE NGIN::ECS)
@@ -24,10 +27,10 @@ target_compile_features(MyGame PRIVATE cxx_std_23)
 set_target_properties(MyGame PROPERTIES CXX_EXTENSIONS OFF)
 ```
 
-`NGINECSConfig.cmake` resolves `NGINBase` and exports `NGIN::ECS`.
-Version 0.2.0 accepts compatible 0.2 requests and rejects a 0.3 request.
+If CMake cannot find the package, add the install prefix to
+`CMAKE_PREFIX_PATH`. `NGINECSConfig.cmake` finds NGIN.Base for you.
 
-## Add Subdirectory
+## Source Tree
 
 ```cmake
 set(NGIN_ECS_BUILD_TESTS OFF CACHE BOOL "")
@@ -38,19 +41,18 @@ add_subdirectory(path/to/NGIN.ECS)
 target_link_libraries(MyGame PRIVATE NGIN::ECS)
 ```
 
-If `NGIN::Base` does not already exist, ECS first tries an installed
-`NGINBase` package and then its sibling `NGIN.Base` source tree.
+If `NGIN::Base` does not already exist, ECS looks for an installed NGIN.Base
+and then for a sibling `NGIN.Base` source directory.
 
-## NGIN Project
+## NGIN Workspace
 
-The workspace needs local package sources/providers for `NGIN.Base` and
-`NGIN.ECS`. A product consumes ECS in its product section:
+Declare the package inside your product section:
 
 ```xml
 <Application>
   <Uses>
     <Package Name="NGIN.ECS"
-             Version=">=0.2.0 &lt;0.3.0"
+             Version=">=0.3.0 &lt;0.4.0"
              Scope="Target" />
   </Uses>
   <Build>
@@ -59,7 +61,22 @@ The workspace needs local package sources/providers for `NGIN.Base` and
 </Application>
 ```
 
-The package exports the same static `NGIN::ECS` target and depends only on
-`NGIN.Base`. It does not pull in `NGIN.Core` or `NGIN.Reflection`.
+The workspace must provide local sources or providers for `NGIN.Base` and
+`NGIN.ECS`. See `Examples/Hello.ECS` for a working product-first project.
 
-The canonical NGIN consumer is `Examples/Hello.ECS`.
+## Verify The Setup
+
+Compile this file and link it to `NGIN::ECS`:
+
+```cpp
+#include <NGIN/ECS/ECS.hpp>
+
+int main()
+{
+    NGIN::ECS::Simulation simulation;
+    return simulation.GetWorld().Stats().AliveEntities == 0 ? 0 : 1;
+}
+```
+
+The library is static and depends only on `NGIN::Base`; it does not bring in
+NGIN.Core or NGIN.Reflection.

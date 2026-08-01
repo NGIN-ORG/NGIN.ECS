@@ -1,45 +1,92 @@
-# Migration From The Prototype API
+# Migrate From 0.2 To 0.3
 
-Version 0.2.0 is the first supported release. Earlier names were prototypes and
-are removed directly.
+Version 0.3 replaces the old scheduler contract. There is no compatibility
+header or alias, so migration mistakes fail at compile time instead of changing
+behavior silently.
 
-## Header And Skeleton
+## Fast Checklist
 
-- Include `NGIN/ECS/ECS.hpp` for the complete user surface.
-- The placeholder library-name and integer-parsing helpers no longer exist.
-- Storage implementation moved to `NGIN/ECS/Detail` and is not a user API.
+- Replace `Scheduler` with `Schedule` or, preferably, `Simulation`.
+- Replace `AddSystem` with `System` or `Each`.
+- Replace `AddExclusiveSystem` with `ExclusiveSystem`.
+- Move frame/tick ownership into `Simulation::Step`.
+- Rename tick APIs to change-version APIs.
+- Give manual `Schedule::Run` an executor and `RunContext`.
+- Use typed resources, local state, and events instead of hidden captures.
 
-## Entities And World Access
+## Normal Game Loop
 
-- `EntityId` is now a strong value type. Use `GetEntityIndex`,
-  `GetEntityGeneration`, and `PackedValue` only for diagnostics.
-- Mutable access uses `TryGetMutable<T>` or `GetMutable<T>`.
-- Mutable access and `Set<T>` mark changed automatically.
-- Public raw archetype/debug access was replaced by `World::Stats`.
-- Time methods use `CurrentTick`, `PreviousTick`, and `AdvanceTick`.
+Before:
 
-## Queries
+```cpp
+World world;
+Scheduler scheduler;
+scheduler.AddSystem("Move", callable);
+scheduler.Run(world);
+```
 
-- Use `Optional<T>` for optional read access.
-- Use PascalCase iteration methods: `ForEach` and `ForEachChunk`.
-- Access data with `row.Get<T>()` and optional data with `row.TryGet<T>()`.
-- Query terms now enforce constness and declared access at compile time.
-- `Added<T>` and `Changed<T>` filter rows but do not grant component access.
-- Structural mutation during callbacks must be deferred through `Commands`.
+After:
 
-## Commands
+```cpp
+Simulation game;
+game.Schedule(Update).Each("Move", callable);
+game.Step(FrameInfo {.DeltaTime = deltaSeconds});
+```
 
-- Deferred spawn returns `DeferredEntity`, which later commands in the same
-  buffer can target.
-- Deferred whole-world clear was removed. Clear immediately outside iteration
-  or use an exclusive system.
-- Flush failure uses completed-prefix semantics and always resets the buffer.
+`Simulation` now owns the world, schedules, executor, resources, events, fixed
+accumulator, frame index, simulation tick, and change boundaries.
 
-## Scheduler
+Use `Each` for ordinary per-entity functions:
 
-- Register systems with `AddSystem` or `AddExclusiveSystem`.
-- Registration returns strong `SystemId`.
-- `Run` rebuilds a dirty plan automatically; eager `Build` is optional.
-- Use `Before` and `After` for explicit ordering.
-- A `Commands&` parameter is a structural barrier. Unrestricted world access
-  uses `ExclusiveWorld` in an explicitly exclusive system.
+```cpp
+game.Schedule(Update).Each(
+    "Move",
+    [](Position& position, const Velocity& velocity) {
+        position.X += velocity.X;
+    });
+```
+
+Use `System` for explicit queries, commands, resources, local state, or events.
+
+## Manual Loop
+
+```cpp
+World world;
+Schedule schedule;
+SerialExecutor executor;
+
+world.AdvanceChangeVersion();
+RunContext context {
+    .ChangeVersion = world.CurrentChangeVersion()};
+
+schedule.Run(world, executor, context);
+```
+
+`Schedule::Run` deliberately advances nothing. Your engine owns every boundary
+on this path.
+
+API renames:
+
+| 0.2 | 0.3 |
+| --- | --- |
+| `CurrentTick()` | `CurrentChangeVersion()` |
+| `PreviousTick()` | `PreviousChangeVersion()` |
+| `AdvanceTick()` | `AdvanceChangeVersion()` |
+
+## Behavior To Recheck
+
+- One schedule run is no longer assumed to be one frame.
+- `Startup`, each fixed substep, and variable update have explicit change
+  boundaries; `Update` and `PostUpdate` share one.
+- Change filters use each system's last successful run as their baseline.
+- Skipped and failed systems keep their old baseline.
+- Parallel failures finish running peers and discard unflushed commands for
+  that stage.
+- Deterministic-parallel mode merges commands in stable stage/system order.
+- `OptionalComponent<T>` is the optional read parameter for `Each`.
+- Query chunk spans and cached plans are available without a separate query API.
+- `EventWriter<T>` publishes at the next boundary;
+  `ImmediateEventWriter<T>` publishes in the current one and creates a barrier.
+
+The new model is explained progressively in [Quick start](QuickStart.md),
+[Systems](Systems.md), and [Simulation](Simulation.md).

@@ -23,8 +23,8 @@ namespace NGIN::ECS::detail
             NGIN::UInt64 current,
             NGIN::UInt64 previous) noexcept
         {
-            world.m_currentTick = current;
-            world.m_previousTick = previous;
+            world.m_currentChangeVersion = current;
+            world.m_previousChangeVersion = previous;
         }
     };
 }

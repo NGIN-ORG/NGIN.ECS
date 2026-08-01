@@ -1,78 +1,159 @@
-# Systems And Scheduler
+# Systems And Scheduling
 
-The 0.2.x scheduler is deterministic and serial. It derives access metadata
-from typed parameters, validates explicit ordering, and groups systems into
-diagnostic stages.
+A system is a named piece of work. A `Schedule` reads its parameter types,
+figures out dependencies, and runs compatible systems together.
 
-## Registration
+Start with `Each` for per-entity logic. Use `System` when you need a query,
+commands, resources, local state, or events.
+
+## Per-Entity Logic With `Each`
 
 ```cpp
-NGIN::ECS::Scheduler scheduler;
-
-const NGIN::ECS::SystemId move = scheduler.AddSystem(
+SystemId move = update.Each<Without<Frozen>>(
     "Move",
-    [](NGIN::ECS::Query<
-        NGIN::ECS::Write<Position>,
-        NGIN::ECS::Read<Velocity>>& query) {
-        query.ForEach([](auto row) {
-            row.template Get<Position>().X +=
-                row.template Get<Velocity>().X;
-        });
+    [](Position& position,
+       const Velocity& velocity,
+       EntityId entity,
+       const FrameInfo& frame) {
+        position.X += velocity.X * static_cast<float>(frame.DeltaTime);
     });
 ```
 
-The scheduler owns the name and callable. Move-only captures are supported.
-Names must be non-empty and unique.
+`Each` infers the data contract:
+
+| Parameter | Declared access |
+| --- | --- |
+| `T&` | write component `T` |
+| `const T&` | read component `T` |
+| `OptionalComponent<T>` | optional read of `T` |
+| `EntityId` | current entity |
+| `FrameInfo`, `FixedStepInfo`, `RunContext` | execution context |
+
+Filters such as `With<Player>` and `Without<Frozen>` go in the template list.
+
+```cpp
+update.Each(
+    "Tint damaged ships",
+    [](Color& color, OptionalComponent<Health> health) {
+        if (health && health->Value < 25)
+        {
+            color = Color::Red;
+        }
+    });
+```
+
+Use a concrete lambda signature. Generic lambdas and overloaded call operators
+are ambiguous, so NGIN.ECS rejects them and points you toward an explicit query.
+
+## Systems With More Context
+
+```cpp
+struct Rules { int MaxEnemies; };
+struct SpawnState { double Cooldown = 0.0; int Wave = 0; };
+struct WaveStarted { int Number; };
+
+update.System(
+    "Spawn enemies",
+    [](Commands& commands,
+       Resource<const Rules> rules,
+       Local<SpawnState> state,
+       EventWriter<WaveStarted> events,
+       const FrameInfo& frame) {
+        state->Cooldown -= frame.DeltaTime;
+        if (state->Cooldown <= 0.0 && rules->MaxEnemies > 0)
+        {
+            for (int i = 0; i < rules->MaxEnemies; ++i)
+            {
+                (void)commands.Spawn(Enemy {}, Health {100});
+            }
+            events.Send(WaveStarted {++state->Wave});
+            state->Cooldown = 1.0;
+        }
+    });
+```
 
 Supported parameters are:
 
-- `Query<Terms...>&` for declared component access;
-- `Commands&` for structural work and a stage barrier;
-- `ExclusiveWorld` through `AddExclusiveSystem` for unrestricted world access.
+- `Query<Terms...>&`
+- `Commands&`
+- `Resource<T>` or `Resource<const T>`
+- `Local<T>`
+- `EventReader<T>`, `EventWriter<T>`, or `ImmediateEventWriter<T>`
+- `const FrameInfo&`, `const FixedStepInfo&`, or `const RunContext&`
+- `ExclusiveWorld`
 
-Other parameter types fail at compile time.
+Resources must be inserted into the simulation before a system requests them.
+Each `Local<T>` instance belongs to one registered system and survives between
+runs.
 
-## Ordering
+## Order Only What Matters
 
-```cpp
-scheduler.Before(load, simulate);
-scheduler.After(render, simulate);
-```
-
-Explicit constraints can reverse registration order, including for conflicting
-systems. Cycles throw a `std::logic_error` naming involved systems.
-
-Read/read systems can share a stage. Read/write and write/write conflicts
-separate stages. Structural and exclusive systems occupy isolated stages and
-prevent later systems from moving before their barrier.
-
-`Build()` performs eager validation. It is optional: registration and ordering
-changes mark the plan dirty, and `Run()` rebuilds automatically.
-
-## Execution
+Data conflicts already create safe stages. Add an explicit edge when the game
+rule—not just memory safety—requires an order:
 
 ```cpp
-scheduler.Run(world);
+const SystemId move = update.Each("Move", moveShips);
+const SystemId collide = update.System("Collide", findCollisions);
+
+update.Before(move, collide);
+// Equivalent: update.After(collide, move);
 ```
 
-After validating the plan, each run attempt advances the world tick once.
-Systems run in stage order and registration-stable topological order. Commands
-flush at the end of each stage.
+Keep the returned `SystemId`; it remains stable. For larger graphs, create
+groups with `CreateGroup`, add systems with `AddToGroup`, then order groups with
+`BeforeGroup` or `AfterGroup`.
 
-If a system throws, later systems do not run and the exception propagates.
-Pending command payloads are destroyed. Earlier successful non-structural
-systems retain the current tick as their last-successful baseline. A structural
-system updates its baseline only after its command flush succeeds.
+Cycles are reported when the schedule builds. Registration order breaks ties
+between otherwise equal choices.
 
-## Diagnostics
+## Skip Work With Conditions
 
-The scheduler exposes read-only diagnostics for:
+```cpp
+update.RunIf(animate, [](const RunContext& context) {
+    return context.Frame.DeltaTime > 0.0;
+});
+```
 
-- system count, names, IDs, and last-run ticks;
-- dirty-plan state;
-- stage count and stage membership;
-- each system's read/write type IDs and barrier flags;
-- explicit ordering edges.
+`SetRunCondition` gates the whole schedule. A skipped system does not advance
+its change-detection baseline, so it can still observe everything that changed
+while it was asleep.
 
-Type IDs are diagnostic process-local values. Stages describe serial conflict
-boundaries in 0.2.x; they are not a parallel execution promise.
+## Choose An Executor
+
+Set the mode once when constructing `Simulation`:
+
+```cpp
+Simulation game {
+    SimulationConfig {
+        .Execution = ExecutionMode::DeterministicParallel}};
+```
+
+| Mode | Best for |
+| --- | --- |
+| `Serial` | simplest debugging and deterministic reference behavior |
+| `Parallel` | maximum throughput where independent-system order is irrelevant |
+| `DeterministicParallel` | parallel work with stable deferred-command merge order |
+
+The schedule separates systems that conflict on components, resources, events,
+commands, or explicit ordering. `MainThreadSystem` always runs on the caller
+thread. `ExclusiveSystem` receives `ExclusiveWorld` and runs alone.
+
+Deterministic parallel execution stabilizes graph choices and command order; it
+does not make floating-point results identical across compilers or platforms.
+
+## See What The Schedule Built
+
+```cpp
+update.Build();
+std::cout << update.DiagnosticsText();
+
+const std::string json = update.DiagnosticsJson();
+const std::string dot = update.DiagnosticsDot();
+```
+
+Diagnostics expose stages, inferred access, ordering reasons, conditions,
+timings, command counts, failures, and last successful change versions. JSON is
+versioned for tools; DOT can be rendered with Graphviz.
+
+For a fully manual loop, see [Manual execution](Simulation.md#manual-execution).
+For failure behavior, see [Safety rules](ErrorsAndThreading.md).

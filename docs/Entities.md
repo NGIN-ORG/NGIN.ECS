@@ -1,76 +1,102 @@
-# Entities And World Lifecycle
+# Entities And Components
 
-`World` owns entities, component storage, ticks, and type metadata. It is
-non-copyable and non-movable.
-
-## EntityId
-
-`EntityId` is a small, trivially copyable generational handle:
+An entity is a small ID. Components are the data attached to it.
 
 ```cpp
-NGIN::ECS::EntityId entity = world.Spawn();
-if (entity && world.IsAlive(entity))
+struct Position { float X; float Y; };
+struct Health { int Value; };
+struct Player {};
+
+World world;
+const EntityId hero = world.Spawn(
+    Position {10.0f, 4.0f},
+    Health {100},
+    Player {});
+```
+
+There is no entity class to inherit from and no registration step. `hero` is
+simply the handle for a row containing those three component types.
+
+## Read And Write Components
+
+Use `Has` or `TryGet` when absence is normal. Use `Get` when absence is a bug.
+
+```cpp
+if (world.Has<Health>(hero))
 {
-    // The handle is live in this world.
+    const Health& health = world.Get<Health>(hero);
+}
+
+if (const Position* position = world.TryGet<Position>(hero))
+{
+    // Read position.
+}
+
+world.GetMutable<Health>(hero).Value -= 10;
+world.Set<Position>(hero, Position {12.0f, 5.0f});
+```
+
+`GetMutable`, `TryGetMutable`, and `Set` mark the component as changed. You do
+not need to report ordinary writes separately.
+
+## Change An Entity's Shape
+
+Adding or removing a component moves the entity to storage with a different
+shape:
+
+```cpp
+world.Add<Poisoned>(hero, Poisoned {.DamagePerSecond = 2});
+world.Remove<Poisoned>(hero);
+world.Despawn(hero);
+```
+
+Use these operations directly when no query is active. Inside systems or query
+callbacks, record [deferred commands](Commands.md) instead.
+
+For many identical entities, `SpawnBatch` avoids repeating setup work:
+
+```cpp
+auto stars = world.SpawnBatch(
+    10'000,
+    Position {},
+    Brightness {1.0f});
+```
+
+The component values are prototypes and must be copyable.
+
+## Entity Lifetime
+
+`EntityId` contains an index and a generation. Reusing a freed slot does not
+make an old handle valid again.
+
+```cpp
+if (hero && world.IsAlive(hero))
+{
+    // Safe to use in this world.
 }
 ```
 
-Default construction yields `NullEntityId`. Equality, ordering, and
-`std::hash<EntityId>` are supported. There is no implicit integer conversion.
+Important rules:
 
-`GetEntityIndex`, `GetEntityGeneration`, and `PackedValue` are diagnostic
-helpers. Packed layout is implementation-defined and must not be persisted.
-Generation exhaustion retires a slot instead of wrapping.
+- A default-constructed ID is `NullEntityId`.
+- IDs belong to the world that created them.
+- `Despawn` ignores an already-stale ID; required operations reject one.
+- `Clear` destroys every entity and invalidates every existing ID.
+- Packed ID values are diagnostic details, not save-game or network IDs.
 
-Handles are world-scoped. The packed value does not encode world ownership, so
-cross-world misuse is invalid even when a coincidentally equal slot is live.
+## World Or Simulation?
 
-## Structural Operations
-
-```cpp
-const auto entity = world.Spawn(Position {}, Velocity {});
-world.Add<Health>(entity, Health {100});
-const bool removed = world.Remove<Velocity>(entity);
-world.Despawn(entity);
-world.Clear();
-```
-
-- `Spawn` returns a live handle after its complete row is constructed.
-- `Despawn` is a no-op for a stale handle.
-- `Add` throws if the entity is stale or the component already exists.
-- `Remove` throws for a stale entity and returns `false` if the component is
-  absent.
-- `Clear` destroys all rows and invalidates every existing handle.
-
-Structural operations can relocate storage and are rejected during query
-iteration. Systems and callbacks use `Commands`.
-
-## Component Access
+`Simulation` owns a `World` and forwards the common operations: spawn, batch
+spawn, despawn, has, get, and mutable get.
 
 ```cpp
-const Position* optional = world.TryGet<Position>(entity);
-const Position& required = world.Get<Position>(entity);
-
-Position* optionalWrite = world.TryGetMutable<Position>(entity);
-Position& requiredWrite = world.GetMutable<Position>(entity);
-
-world.Set<Position>(entity, Position {1.0f, 2.0f});
+Simulation game;
+const EntityId hero = game.Spawn(Health {100});
+game.GetMutable<Health>(hero).Value -= 10;
 ```
 
-Mutable acquisition and `Set` mark the component changed. `MarkChanged<T>` is
-available for interior mutation performed through another owner, but normal
-writes do not need it.
+Use `game.GetWorld()` for lower-level operations such as `Add`, `Remove`,
+`Set`, manual queries, and statistics.
 
-Tags support presence and const access but no mutable data access.
-
-## Statistics
-
-`World::Stats()` returns:
-
-- live entity count;
-- archetype count;
-- chunk count;
-- estimated allocated chunk bytes.
-
-The byte count covers chunk entity/component/tick capacity. It is a diagnostic
-estimate, not a total process allocator measurement.
+`World::Stats()` reports live entities, archetypes, chunks, and estimated chunk
+capacity bytes. It is useful for telemetry, not total process memory accounting.

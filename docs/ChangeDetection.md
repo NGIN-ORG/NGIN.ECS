@@ -1,53 +1,65 @@
-# Change Detection
+# Change Detection Without Bookkeeping
 
-Change tracking is row- and component-granular. Each archetype component column
-has parallel added and changed tick columns.
-
-## Tick Rules
-
-- Spawn marks each initial component added at `CurrentTick()`.
-- Add marks the new component added at `CurrentTick()`.
-- `GetMutable`, `TryGetMutable`, query write access, and `Set` mark changed.
-- Existing component ticks survive migration and swap removal.
-- `AdvanceTick()` sets `PreviousTick()` and increments `CurrentTick()`.
-- Tick comparisons are unsigned-rollover safe for baselines within half the
-  tick range.
-
-Normal writes require no manual notification:
+Use change filters when a system only cares about data that is new since its
+last successful run—for example, rebuilding transforms only after positions
+move.
 
 ```cpp
-world.AdvanceTick();
-world.GetMutable<Position>(entity).X += 1.0f;
-
-NGIN::ECS::Query<
-    NGIN::ECS::Read<Position>,
-    NGIN::ECS::Changed<Position>> changed {world};
+update.System(
+    "Rebuild matrices",
+    [](Query<Read<Position>, Changed<Position>>& changed) {
+        changed.ForEach([](auto row) {
+            const Position& position = row.template Get<Position>();
+            // Rebuild the derived matrix for this entity.
+        });
+    });
 ```
 
-Mutable acquisition may produce a false-positive changed result even if the
-caller does not modify the value. This is deliberate; silent false negatives
-are avoided.
+The scheduled system remembers its own last successful change version. If it
+is skipped or fails, that baseline stays put, so changes are not accidentally
+missed on its next run.
 
-## Added And Changed Filters
+## What Counts As Changed?
+
+- Spawn and `Add` mark a component as added.
+- `Set`, `GetMutable`, and `TryGetMutable` mark it changed.
+- Acquiring write access through a query row marks that row changed.
+- Acquiring `WriteSpan<T>` marks every row in the span changed.
+- `MarkChanged<T>` reports mutation performed through externally owned or
+  interior state.
+
+Marking happens when mutable access is acquired, not after NGIN.ECS compares
+old and new values. This can produce a harmless false positive, but never a
+silent false negative.
+
+## Added Versus Changed
+
+`Added<T>` selects components attached since the baseline. `Changed<T>` selects
+mutable acquisitions since the baseline. Combine a filter with access when you
+need the value:
 
 ```cpp
-NGIN::ECS::Query<
-    NGIN::ECS::Read<Health>,
-    NGIN::ECS::Added<Health>> newHealth {world};
-
-NGIN::ECS::Query<
-    NGIN::ECS::Write<Position>,
-    NGIN::ECS::Changed<Velocity>,
-    NGIN::ECS::Read<Velocity>> react {world, sinceTick};
+Query<Read<Health>, Added<Health>> newlyHealthy {world};
+Query<Read<Health>, Changed<Health>> damaged {world};
 ```
 
-All listed change filters must pass. Filters grant no data access on their own.
-Direct queries default to `PreviousTick`; an explicit constructor tick
-overrides it.
+Versions survive archetype moves and swap removal, so adding an unrelated
+component does not make every existing component look new.
 
-Each scheduler system receives its own last-successful tick as the query
-baseline. A failed system does not advance that baseline, so its next
-successful attempt can still observe work since its previous success.
+## Direct Queries
 
-`MarkChanged<T>(entity)` remains available when interior state changes through
-an external owner without acquiring normal mutable ECS access.
+A query created directly from a world uses `PreviousChangeVersion()` as its
+baseline:
+
+```cpp
+world.AdvanceChangeVersion();
+world.GetMutable<Position>(ship).X += 1.0f;
+
+Query<Read<Position>, Changed<Position>> moved {world};
+```
+
+Pass a version to the query constructor when you manage a different baseline.
+
+`Simulation` advances change boundaries for startup, fixed steps, and variable
+updates. In a manual loop, call `World::AdvanceChangeVersion()` yourself.
+Unsigned version rollover is supported.

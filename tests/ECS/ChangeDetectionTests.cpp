@@ -31,7 +31,7 @@ TEST_CASE("Added is row granular for mixed old and new rows", "[ECS][ChangeDetec
         (void)world.Spawn(Tag{});
     }
 
-    world.AdvanceTick();
+    world.AdvanceChangeVersion();
     for (int i = 0; i < 3; ++i)
     {
         (void)world.Spawn(Tag{});
@@ -55,7 +55,7 @@ TEST_CASE("Added tracks component migration per entity", "[ECS][ChangeDetection]
     const auto untouched = world.Spawn(Transform{1});
     const auto tagged    = world.Spawn(Transform{2});
 
-    world.AdvanceTick();
+    world.AdvanceChangeVersion();
     world.Add<Tag>(tagged, Tag{});
 
     NGIN::UIntSize addedCount = 0;
@@ -83,7 +83,7 @@ TEST_CASE("Changed is row granular and explicit", "[ECS][ChangeDetection]")
         entities.EmplaceBack(world.Spawn(Transform{i}));
     }
 
-    world.AdvanceTick();
+    world.AdvanceChangeVersion();
     world.GetMutable<Transform>(entities[1]).value += 10;
     world.GetMutable<Transform>(entities[4]).value += 20;
 
@@ -101,7 +101,7 @@ TEST_CASE("Changed is row granular and explicit", "[ECS][ChangeDetection]")
     CHECK(sawOne);
     CHECK(sawFour);
 
-    world.AdvanceTick();
+    world.AdvanceChangeVersion();
     changedCount = 0;
     NGIN::ECS::Query<NGIN::ECS::Changed<Transform>> nextFrameQuery {world};
     nextFrameQuery.ForEach([&](auto) { ++changedCount; });
@@ -125,8 +125,8 @@ TEST_CASE("Change filtering remains correct across tick rollover",
     first.ForEach([&](auto) { ++beforeRollover; });
     CHECK(beforeRollover == 1U);
 
-    world.AdvanceTick();
-    CHECK(world.CurrentTick() == 0U);
+    world.AdvanceChangeVersion();
+    CHECK(world.CurrentChangeVersion() == 0U);
     world.Set<Transform>(entity, Transform {3});
 
     NGIN::UIntSize afterRollover = 0;

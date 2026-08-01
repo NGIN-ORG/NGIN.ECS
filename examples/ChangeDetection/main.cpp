@@ -26,7 +26,7 @@ int main()
     addedThisFrame.ForEach([&](auto) { ++addedCount; });
     std::cout << "Added<Tag> this frame: " << static_cast<std::size_t>(addedCount) << "\n";
 
-    world.AdvanceTick();
+    world.AdvanceChangeVersion();
     const auto entity = world.Spawn(Transform{1.0f, 0.0f, 0.0f});
     auto& transform = world.GetMutable<Transform>(entity);
     transform.x += 2.0f;
@@ -36,7 +36,7 @@ int main()
     changedThisFrame.ForEach([&](auto) { ++changedCount; });
     std::cout << "Changed<Transform> this frame: " << static_cast<std::size_t>(changedCount) << "\n";
 
-    world.AdvanceTick();
+    world.AdvanceChangeVersion();
     Query<Changed<Transform>> changedNextFrame {world};
     changedCount = 0;
     changedNextFrame.ForEach([&](auto) { ++changedCount; });

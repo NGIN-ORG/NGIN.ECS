@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.0 - 2026-08-01
+
+Breaking simulation and scheduling redesign.
+
+### Added
+
+- `Simulation` ownership facade with strong named schedules, configurable
+  pipeline, startup/fixed/variable clocks, resources, and events.
+- `Schedule`, explicit `RunContext`, serial/parallel/deterministic-parallel
+  executors, run conditions, system groups, and main-thread/exclusive lanes.
+- Inferred `Schedule::Each`, optional component parameters, typed chunk spans,
+  cached query plans, schema generations, batch spawn, and transition caches.
+- Per-system local state and resource/event conflict metadata.
+- Compiled-graph text, versioned JSON, and DOT diagnostics with constraint
+  reasons, timing, command counts, and failure state.
+
+### Changed
+
+- Change detection uses explicit change-version terminology and boundaries.
+- Low-level schedule execution never advances world time or versions.
+- Dense queries avoid row scratch work and per-row component-column lookup.
+
+### Removed
+
+- The 0.2 `Scheduler`, implicit tick advancement, and compatibility aliases.
+
 ## 0.2.0 - 2026-07-23
 
 First supported public release.

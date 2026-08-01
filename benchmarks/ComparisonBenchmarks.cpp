@@ -1834,7 +1834,7 @@ int main(int argc, char** argv)
                   << config.WarmupRuns << " warmup and "
                   << config.MeasuredRuns << " measured runs.\n"
                   << "{\"type\":\"metadata\",\"schema\":1,"
-                     "\"ngin_ecs_version\":\"0.2.0\","
+                     "\"ngin_ecs_version\":\"0.3.0\","
                      "\"entt_version\":\""
                   << ENTT_VERSION << "\",\"warmup_runs\":"
                   << config.WarmupRuns << ",\"measured_runs\":"

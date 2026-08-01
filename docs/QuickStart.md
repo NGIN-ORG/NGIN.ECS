@@ -1,127 +1,126 @@
-# Ten-Minute Quick Start
+# Build Your First World
 
-## 1. Link The Library
+In this walkthrough, a ship moves across a tiny world. It takes two components,
+one system, and one simulated frame.
 
-```cmake
-find_package(NGINECS 0.2 CONFIG REQUIRED)
+## 1. Describe The Data
 
-add_executable(ECSQuickStart main.cpp)
-target_link_libraries(ECSQuickStart PRIVATE NGIN::ECS)
-target_compile_features(ECSQuickStart PRIVATE cxx_std_23)
-set_target_properties(ECSQuickStart PROPERTIES CXX_EXTENSIONS OFF)
-```
-
-Source-tree integration can use `add_subdirectory`; see
-[Installation](Installation.md).
-
-## 2. Define Components
-
-Components are ordinary values:
+Components are plain C++ types. Keep each one focused on a single kind of data.
 
 ```cpp
+struct Position
+{
+    float X;
+    float Y;
+};
+
+struct Velocity
+{
+    float X;
+    float Y;
+};
+
+struct Frozen {};
+```
+
+`Frozen` is an empty tag: its presence means something, but it stores no value.
+
+## 2. Create A Simulation And An Entity
+
+```cpp
+using namespace NGIN::ECS;
+
+Simulation game {SimulationConfig {.FixedDeltaTime = 0.0}};
+
+const EntityId ship = game.Spawn(
+    Position {0.0f, 0.0f},
+    Velocity {6.0f, 2.0f});
+```
+
+An entity is only an ID. Its components give it shape and behavior.
+
+We disable fixed updates for this first example. Every call to `Step` will run
+the frame schedules once.
+
+## 3. Add A System
+
+```cpp
+game.Schedule(Update).Each<Without<Frozen>>(
+    "Move ships",
+    [](Position& position,
+       const Velocity& velocity,
+       const FrameInfo& frame) {
+        const float seconds = static_cast<float>(frame.DeltaTime);
+        position.X += velocity.X * seconds;
+        position.Y += velocity.Y * seconds;
+    });
+```
+
+The function signature is the access declaration:
+
+- `Position&` writes `Position`.
+- `const Velocity&` reads `Velocity`.
+- `Without<Frozen>` skips frozen entities.
+- `FrameInfo` supplies the frame delta.
+
+`Each` runs once for every matching entity.
+
+## 4. Run A Frame
+
+```cpp
+(void)game.Step(FrameInfo {.DeltaTime = 1.0});
+
+const Position& position = game.Get<Position>(ship);
+// position is now {6, 2}
+```
+
+That is the normal NGIN.ECS loop: describe data, register systems once, then
+call `Step` from your application loop.
+
+## Complete Program
+
+```cpp
+#include <NGIN/ECS/ECS.hpp>
+
+#include <iostream>
+
 struct Position { float X; float Y; };
 struct Velocity { float X; float Y; };
-struct Disabled {};
-```
+struct Frozen {};
 
-`Disabled` is an empty tag. Components do not inherit from an ECS base class.
+int main()
+{
+    using namespace NGIN::ECS;
 
-## 3. Spawn And Access Entities
+    Simulation game {SimulationConfig {.FixedDeltaTime = 0.0}};
+    const EntityId ship = game.Spawn(Position {}, Velocity {6.0f, 2.0f});
 
-```cpp
-NGIN::ECS::World world;
-const auto entity = world.Spawn(
-    Position {0.0f, 0.0f},
-    Velocity {2.0f, 1.0f});
-
-const Position& position = world.Get<Position>(entity);
-Position& writable = world.GetMutable<Position>(entity);
-writable.X = position.X + 1.0f;
-```
-
-`GetMutable` marks `Position` changed immediately. Use `TryGet` and
-`TryGetMutable` when absence is normal.
-
-## 4. Query Data
-
-```cpp
-NGIN::ECS::Query<
-    NGIN::ECS::Write<Position>,
-    NGIN::ECS::Read<Velocity>,
-    NGIN::ECS::Without<Disabled>> moving {world};
-
-moving.ForEach([](auto row) {
-    auto& position = row.template Get<Position>();
-    const auto& velocity = row.template Get<Velocity>();
-    position.X += velocity.X;
-    position.Y += velocity.Y;
-});
-```
-
-The query declaration controls access. `Read<Velocity>` cannot produce a
-mutable reference, and an undeclared component cannot be retrieved.
-
-## 5. Defer Structural Changes
-
-Queries reject immediate spawn, despawn, add, remove, and clear while
-iterating. Record them instead:
-
-```cpp
-NGIN::ECS::Commands commands;
-
-moving.ForEach([&](auto row) {
-    if (row.template Get<Position>().X > 100.0f)
-    {
-        commands.Add<Disabled>(row.Entity(), Disabled {});
-    }
-});
-
-commands.Flush(world);
-```
-
-A deferred spawn can be targeted before flush:
-
-```cpp
-const auto pending = commands.Spawn(Position {});
-commands.Add<Velocity>(pending, Velocity {1.0f, 0.0f});
-commands.Flush(world);
-```
-
-## 6. Run Systems
-
-```cpp
-NGIN::ECS::Scheduler scheduler;
-
-const auto move = scheduler.AddSystem(
-    "Move",
-    [](NGIN::ECS::Query<
-        NGIN::ECS::Write<Position>,
-        NGIN::ECS::Read<Velocity>>& query) {
-        query.ForEach([](auto row) {
-            row.template Get<Position>().X +=
-                row.template Get<Velocity>().X;
+    (void)game.Schedule(Update).Each<Without<Frozen>>(
+        "Move ships",
+        [](Position& position,
+           const Velocity& velocity,
+           const FrameInfo& frame) {
+            const float seconds = static_cast<float>(frame.DeltaTime);
+            position.X += velocity.X * seconds;
+            position.Y += velocity.Y * seconds;
         });
-    });
 
-const auto disable = scheduler.AddSystem(
-    "DisableFarAway",
-    [](NGIN::ECS::Query<NGIN::ECS::Read<Position>>& query,
-       NGIN::ECS::Commands& commands) {
-        query.ForEach([&](auto row) {
-            if (row.template Get<Position>().X > 100.0f)
-            {
-                commands.Add<Disabled>(row.Entity(), Disabled {});
-            }
-        });
-    });
+    (void)game.Step(FrameInfo {.DeltaTime = 1.0});
 
-scheduler.After(disable, move);
-scheduler.Run(world);
+    const auto& position = game.Get<Position>(ship);
+    std::cout << position.X << ", " << position.Y << '\n';
+}
 ```
 
-`Run` rebuilds a changed plan automatically, advances the world tick once, runs
-systems serially, and flushes command barriers between stages.
+Expected output:
 
-The complete maintained programs are in `examples/QuickStart`,
-`examples/ChangeDetection`, and the NGIN package consumer
-`Examples/Hello.ECS`.
+```text
+6, 2
+```
+
+## Where Next?
+
+- Add game logic with [systems and scheduling](Systems.md).
+- Learn how frame and fixed-step work fits together in [simulation and time](Simulation.md).
+- Use [queries](Queries.md) when a system needs custom iteration.
+- Use [commands](Commands.md) to spawn or reshape entities during a system.

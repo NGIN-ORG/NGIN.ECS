@@ -1,0 +1,357 @@
+/// @file ScheduleTests.cpp
+/// @brief Typed systems, deterministic planning, executors, and failure behavior.
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <NGIN/ECS/Schedule.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+namespace
+{
+    struct A
+    {
+        int Value {0};
+    };
+
+    struct B
+    {
+        int Value {0};
+    };
+
+    struct Tag
+    {
+    };
+
+    struct CommandPayload
+    {
+        static inline int Alive = 0;
+
+        CommandPayload() noexcept { ++Alive; }
+        CommandPayload(CommandPayload&&) noexcept { ++Alive; }
+        CommandPayload(const CommandPayload&) = delete;
+        ~CommandPayload() { --Alive; }
+    };
+
+    NGIN::ECS::RunContext AdvanceContext(NGIN::ECS::World& world)
+    {
+        world.AdvanceChangeVersion();
+        return NGIN::ECS::RunContext {
+            .ChangeVersion = world.CurrentChangeVersion()};
+    }
+}
+
+TEST_CASE("Typed parameters derive write and read stages", "[ECS][Schedule]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::SerialExecutor executor;
+    (void)world.Spawn(A {1});
+    std::vector<int> order;
+
+    const auto writer = schedule.System(
+        "Writer",
+        [&](NGIN::ECS::Query<NGIN::ECS::Write<A>>& query) {
+            order.push_back(1);
+            query.ForEach([](auto row) { row.template Get<A>().Value += 5; });
+        });
+    const auto reader = schedule.System(
+        "Reader",
+        [&](NGIN::ECS::Query<NGIN::ECS::Read<A>>& query) {
+            order.push_back(2);
+            query.ForEach([](auto row) {
+                CHECK(row.template Get<A>().Value == 6);
+            });
+        });
+
+    schedule.Build();
+    CHECK(schedule.StageCount() == 2U);
+    CHECK(schedule.StageSystemId(0, 0) == writer);
+    CHECK(schedule.StageSystemId(1, 0) == reader);
+    CHECK(schedule.SystemWriteAt(writer, 0) == NGIN::ECS::GetTypeId<A>());
+    CHECK(schedule.SystemReadAt(reader, 0) == NGIN::ECS::GetTypeId<A>());
+
+    const auto context = AdvanceContext(world);
+    const auto result = schedule.Run(world, executor, context);
+    CHECK(result.SystemsCompleted == 2U);
+    CHECK(order == std::vector<int> {1, 2});
+}
+
+TEST_CASE("Low-level schedule execution never advances change versions",
+          "[ECS][Schedule][ChangeDetection]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule first;
+    NGIN::ECS::Schedule second;
+    NGIN::ECS::SerialExecutor executor;
+    (void)first.System("First", []() {});
+    (void)second.System("Second", []() {});
+
+    const auto context = AdvanceContext(world);
+    const auto version = world.CurrentChangeVersion();
+    (void)first.Run(world, executor, context);
+    (void)second.Run(world, executor, context);
+    CHECK(world.CurrentChangeVersion() == version);
+}
+
+TEST_CASE("Each infers component access and entity context", "[ECS][Schedule][Each]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::SerialExecutor executor;
+    const auto entity = world.Spawn(A {2}, B {3});
+    NGIN::ECS::EntityId seen;
+
+    const auto system = schedule.Each(
+        "Move",
+        [&](A& output, const B& input, NGIN::ECS::EntityId id) {
+            output.Value += input.Value;
+            seen = id;
+        });
+    schedule.Build();
+    CHECK(schedule.SystemWriteAt(system, 0) == NGIN::ECS::GetTypeId<A>());
+    CHECK(schedule.SystemReadAt(system, 0) == NGIN::ECS::GetTypeId<B>());
+
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    CHECK(seen == entity);
+    CHECK(world.Get<A>(entity).Value == 5);
+}
+
+TEST_CASE("Each supports explicit filters and optional reads", "[ECS][Schedule][Each]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::SerialExecutor executor;
+    const auto withOptional = world.Spawn(A {1}, B {4});
+    const auto withoutOptional = world.Spawn(A {2});
+    (void)world.Spawn(A {100}, Tag {});
+    (void)schedule.Each<NGIN::ECS::Without<Tag>>(
+        "Optional",
+        [](A& value, NGIN::ECS::OptionalComponent<B> optional) {
+            value.Value += optional ? optional->Value : 1;
+        });
+
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    CHECK(world.Get<A>(withOptional).Value == 5);
+    CHECK(world.Get<A>(withoutOptional).Value == 3);
+}
+
+TEST_CASE("Commands force barriers and deterministic flush", "[ECS][Schedule]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::SerialExecutor executor;
+    (void)schedule.System("Spawner", [](NGIN::ECS::Commands& commands) {
+        for (int index = 0; index < 10; ++index)
+        {
+            (void)commands.Spawn(Tag {});
+        }
+    });
+    (void)schedule.System(
+        "Counter",
+        [](NGIN::ECS::Query<NGIN::ECS::Read<Tag>>& query) {
+            NGIN::UIntSize count = 0;
+            query.ForEach([&](auto) { ++count; });
+            CHECK(count == 10U);
+        });
+
+    const auto result = schedule.Run(world, executor, AdvanceContext(world));
+    CHECK(schedule.StageCount() == 2U);
+    CHECK(result.CommandsApplied == 10U);
+}
+
+TEST_CASE("Explicit ordering is deterministic and cycles are rejected",
+          "[ECS][Schedule]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::SerialExecutor executor;
+    std::vector<int> order;
+    const auto first = schedule.System("First", [&]() { order.push_back(1); });
+    const auto second = schedule.System("Second", [&]() { order.push_back(2); });
+    schedule.Before(second, first);
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    CHECK(order == std::vector<int> {2, 1});
+
+    NGIN::ECS::Schedule cyclic;
+    const auto a = cyclic.System("A", []() {});
+    const auto b = cyclic.System("B", []() {});
+    cyclic.Before(a, b);
+    cyclic.Before(b, a);
+    CHECK_THROWS_AS(cyclic.Build(), std::logic_error);
+}
+
+TEST_CASE("Failed systems preserve successful baselines", "[ECS][Schedule]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::SerialExecutor executor;
+    const auto successful = schedule.System("Successful", []() {});
+    const auto failing = schedule.System("Failing", []() {
+        throw std::runtime_error("failed");
+    });
+    const auto context = AdvanceContext(world);
+
+    CHECK_THROWS_AS(schedule.Run(world, executor, context), std::runtime_error);
+    CHECK(schedule.SystemLastSuccessfulChangeVersion(successful) ==
+          context.ChangeVersion);
+    CHECK(schedule.SystemLastSuccessfulChangeVersion(failing) == 0U);
+}
+
+TEST_CASE("Failure destroys pending command payloads", "[ECS][Schedule]")
+{
+    CHECK(CommandPayload::Alive == 0);
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::SerialExecutor executor;
+    (void)schedule.System("RecordThenFail", [](NGIN::ECS::Commands& commands) {
+        (void)commands.Spawn(CommandPayload {});
+        throw std::runtime_error("failed after recording");
+    });
+
+    CHECK_THROWS_AS(
+        schedule.Run(world, executor, AdvanceContext(world)),
+        std::runtime_error);
+    CHECK(CommandPayload::Alive == 0);
+    CHECK(world.AliveCount() == 0U);
+}
+
+TEST_CASE("Parallel executors overlap independent systems", "[ECS][Schedule][Parallel]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::ParallelExecutor executor;
+    std::atomic<int> active {0};
+    std::atomic<int> peak {0};
+    const auto work = [&]() {
+        const auto now = active.fetch_add(1) + 1;
+        auto observed = peak.load();
+        while (observed < now &&
+               !peak.compare_exchange_weak(observed, now))
+        {
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        active.fetch_sub(1);
+    };
+    (void)schedule.System("One", work);
+    (void)schedule.System("Two", work);
+
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    CHECK(peak.load() == 2);
+    CHECK(schedule.LastExecutionMode() == NGIN::ECS::ExecutionMode::Parallel);
+}
+
+TEST_CASE("Deterministic parallel command merge follows system order",
+          "[ECS][Schedule][Parallel]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::DeterministicParallelExecutor executor;
+    (void)schedule.System("First", [](NGIN::ECS::Commands& commands) {
+        (void)commands.Spawn(A {1});
+    });
+    (void)schedule.System("Second", [](NGIN::ECS::Commands& commands) {
+        (void)commands.Spawn(A {2});
+    });
+
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    std::vector<int> values;
+    NGIN::ECS::Query<NGIN::ECS::Read<A>> query {world};
+    query.ForEach([&](auto row) { values.push_back(row.template Get<A>().Value); });
+    CHECK(values == std::vector<int> {1, 2});
+}
+
+TEST_CASE("Run conditions skip without advancing successful baselines",
+          "[ECS][Schedule][Condition]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::SerialExecutor executor;
+    bool enabled = false;
+    int runs = 0;
+    const auto system = schedule.System("Conditional", [&]() { ++runs; });
+    schedule.RunIf(system, [&](const NGIN::ECS::RunContext&) { return enabled; });
+    const auto first = AdvanceContext(world);
+    (void)schedule.Run(world, executor, first);
+    CHECK(runs == 0);
+    CHECK(schedule.SystemLastCondition(system) == NGIN::ECS::ConditionResult::Skipped);
+    CHECK(schedule.SystemLastSuccessfulChangeVersion(system) == 0U);
+
+    enabled = true;
+    const auto second = AdvanceContext(world);
+    (void)schedule.Run(world, executor, second);
+    CHECK(runs == 1);
+    CHECK(schedule.SystemLastSuccessfulChangeVersion(system) == second.ChangeVersion);
+}
+
+TEST_CASE("Groups order stable system handles", "[ECS][Schedule][Group]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::SerialExecutor executor;
+    std::vector<int> order;
+    const auto render = schedule.System("Render", [&]() { order.push_back(2); });
+    const auto simulate = schedule.System("Simulate", [&]() { order.push_back(1); });
+    const auto simulationGroup = schedule.CreateGroup("Simulation");
+    const auto renderGroup = schedule.CreateGroup("Render");
+    schedule.AddToGroup(simulate, simulationGroup);
+    schedule.AddToGroup(render, renderGroup);
+    schedule.BeforeGroup(simulationGroup, renderGroup);
+
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    CHECK(order == std::vector<int> {1, 2});
+}
+
+TEST_CASE("Compiled diagnostics expose edge reasons and stable formats",
+          "[ECS][Schedule][Diagnostics]")
+{
+    NGIN::ECS::Schedule schedule;
+    const auto writer = schedule.Each("Writer", [](A& value) { ++value.Value; });
+    const auto reader = schedule.Each("Reader", [](const A&) {});
+    schedule.After(reader, writer);
+    schedule.Build();
+
+    CHECK(schedule.ConstraintCount() >= 2U);
+    CHECK(schedule.DiagnosticsText().find("component-conflict") != std::string::npos);
+    CHECK(schedule.DiagnosticsJson().find("\"schemaVersion\":1") !=
+          std::string::npos);
+    CHECK(schedule.DiagnosticsDot().find("digraph Schedule") != std::string::npos);
+}
+
+TEST_CASE("Parallel failure discards stage commands and reports committed peers",
+          "[ECS][Schedule][Parallel][Failure]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::ParallelExecutor executor;
+    (void)schedule.System("CommandsThenFail", [](NGIN::ECS::Commands& commands) {
+        (void)commands.Spawn(Tag {});
+        throw std::runtime_error("parallel failure");
+    });
+
+    CHECK_THROWS_AS(
+        schedule.Run(world, executor, AdvanceContext(world)),
+        NGIN::ECS::ExecutionError);
+    CHECK(world.AliveCount() == 0U);
+}
+
+TEST_CASE("Main-thread systems use the caller lane", "[ECS][Schedule][Parallel]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::Schedule schedule;
+    NGIN::ECS::ParallelExecutor executor;
+    const auto caller = std::this_thread::get_id();
+    std::thread::id observed;
+    const auto system = schedule.MainThreadSystem(
+        "MainThread",
+        [&]() { observed = std::this_thread::get_id(); });
+
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    CHECK(observed == caller);
+    CHECK(schedule.SystemRequiresMainThread(system));
+}

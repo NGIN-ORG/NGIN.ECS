@@ -1,25 +1,40 @@
-# NGIN.ECS Documentation
+# NGIN.ECS Guides
 
-Start with [QuickStart](QuickStart.md), then use the focused documents as
-contracts for each part of the 0.2.x API.
+You do not need to read these in order. Pick the route that matches what you
+are doing.
 
-- [Installation](Installation.md)
-- [Entities](Entities.md)
-- [Component requirements](ComponentRequirements.md)
-- [Storage](Storage.md)
-- [Queries](Queries.md)
-- [Commands](Commands.md)
-- [Systems](Systems.md)
-- [Change detection](ChangeDetection.md)
-- [Errors, invalidation, and threading](ErrorsAndThreading.md)
-- [API summary](API.md)
-- [Prototype migration](Migration.md)
+## I Want To Build Something
 
-The supported umbrella include is:
+1. [Quick start](QuickStart.md) — create a world, move entities, run a frame.
+2. [Systems](Systems.md) — turn game rules into scheduled work.
+3. [Simulation](Simulation.md) — add startup, fixed updates, resources, events,
+   and parallel execution.
+
+## I Need To Solve A Problem
+
+| I need to… | Read… |
+| --- | --- |
+| create, inspect, or destroy entities | [Entities and components](Entities.md) |
+| find entities with a particular shape | [Queries](Queries.md) |
+| spawn or change entities from a system | [Deferred commands](Commands.md) |
+| react only to new or modified data | [Change detection](ChangeDetection.md) |
+| understand references, failures, or threads | [Safety rules](ErrorsAndThreading.md) |
+| diagnose a component type error | [Component requirements](ComponentRequirements.md) |
+
+## I Need Reference Material
+
+- [API cheat sheet](API.md) — names and common signatures at a glance.
+- [Storage model](Storage.md) — archetypes, chunks, relocation, and invalidation.
+- [Installation](Installation.md) — CMake and NGIN workspace recipes.
+- [0.2 → 0.3 migration](Migration.md) — direct replacements and behavior changes.
+- [Benchmarks](../benchmarks/README.md) — methodology and current comparison data.
+
+Most programs can include the complete public surface with:
 
 ```cpp
 #include <NGIN/ECS/ECS.hpp>
 ```
 
-Focused headers are also supported. Headers under `NGIN/ECS/Detail` are
-implementation details and are excluded from the compatibility policy.
+Focused public headers include `World.hpp`, `Query.hpp`, `Commands.hpp`,
+`Schedule.hpp`, `Simulation.hpp`, and `SystemParameters.hpp`. Do not include
+headers under `NGIN/ECS/Detail` directly.

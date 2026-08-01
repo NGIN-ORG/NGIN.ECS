@@ -1,6 +1,7 @@
 #include <NGIN/ECS/Commands.hpp>
 #include <NGIN/ECS/Query.hpp>
 #include <NGIN/ECS/World.hpp>
+#include <NGIN/ECS/Schedule.hpp>
 #include <NGIN/Containers/Vector.hpp>
 
 #include <algorithm>
@@ -52,18 +53,23 @@ namespace
         }
 
         std::sort(samples.begin(), samples.end());
+        const auto minimum = samples.front();
         const auto median = samples[samples.size() / 2];
+        const auto p90 = samples[((samples.size() - 1U) * 9U) / 10U];
         const auto bytesPerEntity = entityCount == 0
             ? 0.0
             : static_cast<double>(observation.StorageBytes) /
               static_cast<double>(entityCount);
 
-        std::cout << name << ": median " << median << " us, "
+        std::cout << name << ": min/median/p90 " << minimum << "/"
+                  << median << "/" << p90 << " us, "
                   << bytesPerEntity << " storage bytes/entity\n";
         std::cout << "{\"name\":\"" << name
                   << "\",\"iterations\":" << iterations
                   << ",\"entities\":" << entityCount
+                  << ",\"minimum_us\":" << minimum
                   << ",\"median_us\":" << median
+                  << ",\"p90_us\":" << p90
                   << ",\"storage_bytes\":" << observation.StorageBytes
                   << ",\"storage_bytes_per_entity\":" << bytesPerEntity
                   << "}\n";
@@ -85,6 +91,16 @@ int main()
                 Velocity {1.0f, 2.0f, 3.0f},
                 Tag {});
         }
+        return BenchmarkObservation {world.Stats().EstimatedStorageBytes};
+    });
+
+    RunBenchmark("ngin.spawn.batch", entityCount, [&] {
+        World world;
+        (void)world.SpawnBatch(
+            static_cast<NGIN::UIntSize>(entityCount),
+            Transform {0.0f, 0.0f, 0.0f},
+            Velocity {1.0f, 2.0f, 3.0f},
+            Tag {});
         return BenchmarkObservation {world.Stats().EstimatedStorageBytes};
     });
 
@@ -124,6 +140,40 @@ int main()
         return BenchmarkObservation {
             queryWorld.Stats().EstimatedStorageBytes
         };
+    });
+
+    RunBenchmark("ngin.query.chunk.write", entityCount, [&] {
+        Query<Write<Transform>, Read<Velocity>> query {queryWorld};
+        query.ForEachChunk([](const auto& chunk) {
+            auto transforms = chunk.template WriteSpan<Transform>();
+            const auto velocities = chunk.template ReadSpan<Velocity>();
+            for (std::size_t index = 0; index < transforms.size(); ++index)
+            {
+                transforms[index].x += velocities[index].x;
+                transforms[index].y += velocities[index].y;
+                transforms[index].z += velocities[index].z;
+            }
+        });
+        return BenchmarkObservation {queryWorld.Stats().EstimatedStorageBytes};
+    });
+
+    Schedule eachSchedule;
+    SerialExecutor serialExecutor;
+    (void)eachSchedule.Each(
+        "Move",
+        [](Transform& transform, const Velocity& velocity) {
+            transform.x += velocity.x;
+            transform.y += velocity.y;
+            transform.z += velocity.z;
+        });
+    RunBenchmark("ngin.schedule.each", entityCount, [&] {
+        queryWorld.AdvanceChangeVersion();
+        (void)eachSchedule.Run(
+            queryWorld,
+            serialExecutor,
+            RunContext {
+                .ChangeVersion = queryWorld.CurrentChangeVersion()});
+        return BenchmarkObservation {queryWorld.Stats().EstimatedStorageBytes};
     });
 
     RunBenchmark("ngin.commands", entityCount, [&] {

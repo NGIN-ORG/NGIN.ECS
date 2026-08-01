@@ -111,7 +111,7 @@ TEST_CASE("Write access marks changed automatically", "[ECS][Query]")
     NGIN::ECS::World world;
     (void)world.Spawn(Transform {1, 2, 3});
     (void)world.Spawn(Transform {4, 5, 6});
-    world.AdvanceTick();
+    world.AdvanceChangeVersion();
 
     NGIN::ECS::Query<NGIN::ECS::Write<Transform>> writeQuery {world};
     writeQuery.ForEach([](auto row) {
@@ -228,3 +228,44 @@ static_assert(NGIN::ECS::detail::QueryTermsValidV<
 static_assert(!NGIN::ECS::detail::QueryTermsValidV<
               NGIN::ECS::Read<Transform>,
               NGIN::ECS::With<Transform>>);
+
+TEST_CASE("Dense chunk spans share the query iteration backend", "[ECS][Query][Chunk]")
+{
+    NGIN::ECS::World world;
+    (void)world.Spawn(Transform {1, 0, 0}, Velocity {2, 0, 0});
+    (void)world.Spawn(Transform {3, 0, 0}, Velocity {4, 0, 0});
+    NGIN::ECS::Query<
+        NGIN::ECS::Write<Transform>,
+        NGIN::ECS::Read<Velocity>> query {world};
+
+    query.ForEachChunk([](const auto& chunk) {
+        auto transforms = chunk.template WriteSpan<Transform>();
+        const auto velocities = chunk.template ReadSpan<Velocity>();
+        REQUIRE(transforms.size() == velocities.size());
+        for (std::size_t index = 0; index < transforms.size(); ++index)
+        {
+            transforms[index].x += velocities[index].vx;
+        }
+    });
+
+    float sum = 0.0f;
+    NGIN::ECS::Query<NGIN::ECS::Read<Transform>> verify {world};
+    verify.ForEach([&](auto row) { sum += row.template Get<Transform>().x; });
+    CHECK(sum == 10.0f);
+}
+
+TEST_CASE("Cached query plans refresh when a new archetype appears",
+          "[ECS][Query][Cache]")
+{
+    NGIN::ECS::World world;
+    (void)world.Spawn(Transform {1, 0, 0});
+    NGIN::ECS::Query<NGIN::ECS::Read<Transform>> query {world};
+    NGIN::UIntSize count = 0;
+    query.ForEach([&](auto) { ++count; });
+    CHECK(count == 1U);
+
+    (void)world.Spawn(Transform {2, 0, 0}, Velocity {});
+    count = 0;
+    query.ForEach([&](auto) { ++count; });
+    CHECK(count == 2U);
+}

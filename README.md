@@ -1,107 +1,87 @@
 # NGIN.ECS
 
-`NGIN.ECS` 0.2.0 is a compact, type-safe C++23 entity-component-system
-library. It provides generational entity handles, archetype/SoA storage,
-typed queries, deferred structural commands, row-level change detection, and
-a deterministic serial scheduler.
+Build worlds out of small C++ types, then write the rules that make them move.
 
-The only runtime dependency is `NGIN::Base`. The supported 0.2.x artifact is a
-static library; no stable binary ABI is promised before 1.0.
-
-## Requirements
-
-- CMake 3.20 or newer
-- a C++23 compiler
-- `NGINBase` 0.1.x
-
-Release CI covers MSVC on Windows, GCC and Clang on Linux, and AppleClang on
-macOS. Compiler extensions are disabled.
-
-## CMake
-
-Installed packages expose `NGIN::ECS`:
-
-```cmake
-find_package(NGINECS 0.2 CONFIG REQUIRED)
-target_link_libraries(MyGame PRIVATE NGIN::ECS)
-```
-
-For source-tree integration:
-
-```cmake
-set(NGIN_ECS_BUILD_TESTS OFF)
-set(NGIN_ECS_BUILD_EXAMPLES OFF)
-add_subdirectory(path/to/NGIN.ECS)
-target_link_libraries(MyGame PRIVATE NGIN::ECS)
-```
-
-See [Installation](docs/Installation.md) for install and NGIN package examples.
-
-## First Program
+NGIN.ECS is a C++23 entity-component-system library designed for games,
+simulations, and tools that need predictable data flow without framework
+ceremony.
 
 ```cpp
 #include <NGIN/ECS/ECS.hpp>
 
-struct Position { float X; };
-struct Velocity { float X; };
+struct Position { float X; float Y; };
+struct Velocity { float X; float Y; };
 
 int main()
 {
-    NGIN::ECS::World world;
-    const auto entity = world.Spawn(Position {0.0f}, Velocity {2.0f});
+    using namespace NGIN::ECS;
 
-    NGIN::ECS::Scheduler scheduler;
-    (void)scheduler.AddSystem(
+    Simulation game {SimulationConfig {.FixedDeltaTime = 0.0}};
+    const EntityId ship = game.Spawn(Position {}, Velocity {6.0f, 2.0f});
+
+    (void)game.Schedule(Update).Each(
         "Move",
-        [](NGIN::ECS::Query<
-            NGIN::ECS::Write<Position>,
-            NGIN::ECS::Read<Velocity>>& query) {
-            query.ForEach([](auto row) {
-                row.template Get<Position>().X +=
-                    row.template Get<Velocity>().X;
-            });
+        [](Position& position,
+           const Velocity& velocity,
+           const FrameInfo& frame) {
+            position.X += velocity.X * static_cast<float>(frame.DeltaTime);
+            position.Y += velocity.Y * static_cast<float>(frame.DeltaTime);
         });
 
-    scheduler.Run(world);
-    return world.Get<Position>(entity).X == 2.0f ? 0 : 1;
+    (void)game.Step(FrameInfo {.DeltaTime = 1.0});
+    return game.Get<Position>(ship).X == 6.0f ? 0 : 1;
 }
 ```
 
-Mutable query and world access marks the component changed automatically.
-Structural changes during iteration are recorded through `Commands`.
+No entity base class. No component registration. The parameter types on
+`Move` tell NGIN.ECS exactly what the system reads and writes.
 
-## Core Rules
+## Why NGIN.ECS?
 
-- An `EntityId` is valid only in the `World` that created it.
-- Query terms determine which component data a callback can access.
-- Rows, chunk views, pointers, and references are callback-scoped and
-  non-owning.
-- Immediate structural mutation is rejected while a query is active.
-- `Commands::Flush` applies a completed prefix if an operation fails, then
-  empties and invalidates the buffer.
-- The scheduler is serial and deterministic. Stages describe conflicts and
-  barriers; they do not imply parallel execution in 0.2.x.
-- A `World`, its queries, and its command application are single-threaded.
+- **Plain types in, fast storage out.** Components are ordinary C++ objects,
+  stored in archetype-based structure-of-arrays chunks.
+- **Systems explain themselves.** `T&` means write, `const T&` means read, and
+  explicit filters handle the rest.
+- **A game loop is included.** `Simulation` owns schedules, fixed updates,
+  resources, events, and time.
+- **Parallelism is opt-in, not mysterious.** The schedule derives safe stages
+  from declared access and can explain the resulting graph.
+- **Low-level control stays available.** Use `World`, `Query`, `Schedule`, and
+  typed chunk spans directly when you need them.
 
-## Documentation
+The mental model fits on four lines:
 
-- [Ten-minute quick start](docs/QuickStart.md)
-- [Entities and world lifecycle](docs/Entities.md)
-- [Queries](docs/Queries.md)
-- [Deferred commands](docs/Commands.md)
-- [Systems and scheduling](docs/Systems.md)
-- [Change detection](docs/ChangeDetection.md)
-- [Component requirements](docs/ComponentRequirements.md)
-- [Errors, invalidation, and threading](docs/ErrorsAndThreading.md)
-- [Storage model](docs/Storage.md)
-- [API summary](docs/API.md)
-- [Prototype migration](docs/Migration.md)
-- [Regression and EnTT comparison benchmarks](benchmarks/README.md)
+```text
+World       owns entities and components
+Schedule    describes work and ordering
+Executor    runs compatible work
+Simulation  owns the loop and connects everything
+```
 
-## Compatibility
+## Start Here
 
-The documented 0.2.x source API follows semantic versioning. Patch releases do
-not intentionally break documented usage. Detail headers under
-`NGIN/ECS/Detail` are installed for template implementation needs but are not
-compatibility surfaces. Source-breaking changes may occur in 0.3.0 with
-migration notes.
+1. [Build your first world](docs/QuickStart.md) — a ten-minute walkthrough.
+2. [Understand systems](docs/Systems.md) — reads, writes, filters, and commands.
+3. [Run the simulation](docs/Simulation.md) — frames, fixed steps, and events.
+
+Or jump straight to the [documentation map](docs/README.md) or
+[API cheat sheet](docs/API.md).
+
+## Add It To CMake
+
+```cmake
+find_package(NGINECS 0.3 CONFIG REQUIRED)
+target_link_libraries(MyGame PRIVATE NGIN::ECS)
+```
+
+NGIN.ECS 0.3 requires CMake 3.20+, C++23, and NGIN.Base 0.1.x. See
+[Installation](docs/Installation.md) for installed, source-tree, and NGIN
+workspace setups.
+
+## Version Notes
+
+The supported artifact is a static library. Binary compatibility is not
+promised before 1.0. Version 0.3 intentionally replaces the old `Scheduler`
+API; existing users should follow the [0.2 → 0.3 migration](docs/Migration.md).
+
+Headers under `NGIN/ECS/Detail` are implementation details.

@@ -7,9 +7,11 @@
 #include <NGIN/Containers/HashMap.hpp>
 #include <NGIN/Containers/Vector.hpp>
 
+#include <atomic>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 namespace NGIN::ECS
@@ -39,13 +41,25 @@ namespace NGIN::ECS
         World(World&&)                 = delete;
         World& operator=(World&&)      = delete;
 
-        [[nodiscard]] NGIN::UInt64 CurrentTick() const noexcept { return m_currentTick; }
-        [[nodiscard]] NGIN::UInt64 PreviousTick() const noexcept { return m_previousTick; }
-
-        void AdvanceTick() noexcept
+        [[nodiscard]] NGIN::UInt64 CurrentChangeVersion() const noexcept
         {
-            m_previousTick = m_currentTick;
-            ++m_currentTick;
+            return m_currentChangeVersion;
+        }
+
+        [[nodiscard]] NGIN::UInt64 PreviousChangeVersion() const noexcept
+        {
+            return m_previousChangeVersion;
+        }
+
+        [[nodiscard]] NGIN::UInt64 SchemaGeneration() const noexcept
+        {
+            return m_schemaGeneration;
+        }
+
+        void AdvanceChangeVersion() noexcept
+        {
+            m_previousChangeVersion = m_currentChangeVersion;
+            ++m_currentChangeVersion;
         }
 
         [[nodiscard]] EntityId Spawn()
@@ -65,6 +79,46 @@ namespace NGIN::ECS
             payloads.Reserve(sizeof...(Cs));
             (payloads.EmplaceBack(CapturePayload(std::forward<Cs>(components))), ...);
             return SpawnWithPayloads(payloads);
+        }
+
+        template<typename... Cs>
+        [[nodiscard]] NGIN::Containers::Vector<EntityId> SpawnBatch(
+            NGIN::UIntSize count,
+            const Cs&... components)
+        {
+            static_assert(
+                detail::UniqueComponentsV<Cs...>,
+                "World::SpawnBatch cannot contain duplicate component types.");
+            static_assert(
+                (std::is_copy_constructible_v<std::remove_cvref_t<Cs>> && ...),
+                "World::SpawnBatch component prototypes must be copy constructible.");
+            ValidateStructuralMutation();
+
+            NGIN::Containers::Vector<ComponentPayload> payloads;
+            payloads.Reserve(sizeof...(Cs));
+            (payloads.EmplaceBack(CapturePayload(components)), ...);
+            const auto archetypeIndex =
+                GetOrCreateArchetypeIndex(BuildSignatureFromPayloads(payloads));
+
+            NGIN::Containers::Vector<EntityId> entities;
+            entities.Reserve(count);
+            try
+            {
+                for (NGIN::UIntSize index = 0; index < count; ++index)
+                {
+                    entities.EmplaceBack(
+                        SpawnWithPayloads(payloads, archetypeIndex));
+                }
+            }
+            catch (...)
+            {
+                for (NGIN::UIntSize index = entities.Size(); index > 0; --index)
+                {
+                    Despawn(entities[index - 1]);
+                }
+                throw;
+            }
+            return entities;
         }
 
         void Despawn(EntityId entityId)
@@ -113,6 +167,8 @@ namespace NGIN::ECS
             m_archetypes.Clear();
             m_archIndex.Clear();
             m_slots.Clear();
+            m_transitionPlans.clear();
+            ++m_schemaGeneration;
         }
 
         template<typename T>
@@ -174,7 +230,10 @@ namespace NGIN::ECS
                           "Mutable component access requires an unqualified component type.");
             static_assert(!std::is_empty_v<Component>,
                           "Tag components do not expose mutable data.");
-            if (m_iterationDepth != 0 || !IsAlive(entityId))
+            if (m_iterationDepth != 0 ||
+                (m_parallelQueries &&
+                 m_parallelIterationDepth.load(std::memory_order_acquire) != 0) ||
+                !IsAlive(entityId))
             {
                 return nullptr;
             }
@@ -193,7 +252,7 @@ namespace NGIN::ECS
             }
 
             auto* chunk = archetype->GetChunk(slot.Location.ChunkIndex);
-            chunk->SetChangedTick(column, slot.Location.RowIndex, m_currentTick);
+            chunk->SetChangedTick(column, slot.Location.RowIndex, m_currentChangeVersion);
             return static_cast<Component*>(
                 chunk->ComponentPtr(column, slot.Location.RowIndex));
         }
@@ -276,7 +335,10 @@ namespace NGIN::ECS
             if constexpr (std::is_empty_v<Component>)
             {
                 auto* chunk = archetype->GetChunk(slot.Location.ChunkIndex);
-                chunk->SetChangedTick(column, slot.Location.RowIndex, m_currentTick);
+                chunk->SetChangedTick(
+                    column,
+                    slot.Location.RowIndex,
+                    m_currentChangeVersion);
                 return;
             }
 
@@ -305,7 +367,10 @@ namespace NGIN::ECS
                 info.Destroy(replacementStorage);
                 throw;
             }
-            chunk->SetChangedTick(column, slot.Location.RowIndex, m_currentTick);
+            chunk->SetChangedTick(
+                column,
+                slot.Location.RowIndex,
+                m_currentChangeVersion);
         }
 
         template<typename T>
@@ -316,7 +381,10 @@ namespace NGIN::ECS
             auto* archetype = m_archetypes[m_slots[GetEntityIndex(entityId)].Location.ArchetypeIndex].Get();
             const auto column = archetype->ColumnIndexOf(GetTypeId<T>());
             auto* chunk = archetype->GetChunk(m_slots[GetEntityIndex(entityId)].Location.ChunkIndex);
-            chunk->SetChangedTick(column, m_slots[GetEntityIndex(entityId)].Location.RowIndex, m_currentTick);
+            chunk->SetChangedTick(
+                column,
+                m_slots[GetEntityIndex(entityId)].Location.RowIndex,
+                m_currentChangeVersion);
         }
 
         [[nodiscard]] WorldStats Stats() const noexcept
@@ -418,7 +486,18 @@ namespace NGIN::ECS
             return ArchetypeSignature::FromUnordered(std::move(types));
         }
 
-        [[nodiscard]] EntityId SpawnWithPayloads(const NGIN::Containers::Vector<ComponentPayload>& payloads)
+        [[nodiscard]] EntityId SpawnWithPayloads(
+            const NGIN::Containers::Vector<ComponentPayload>& payloads)
+        {
+            return SpawnWithPayloads(
+                payloads,
+                GetOrCreateArchetypeIndex(
+                    BuildSignatureFromPayloads(payloads)));
+        }
+
+        [[nodiscard]] EntityId SpawnWithPayloads(
+            const NGIN::Containers::Vector<ComponentPayload>& payloads,
+            NGIN::UIntSize archetypeIndex)
         {
             const auto entityId = m_entities.Create();
             if (IsNull(entityId))
@@ -426,12 +505,10 @@ namespace NGIN::ECS
                 throw std::overflow_error("World entity capacity is exhausted.");
             }
 
-            NGIN::UIntSize archetypeIndex = kInvalidIndex;
             ArchetypeRowAddress rowAddress {};
             try
             {
                 EnsureEntitySlot(entityId);
-                archetypeIndex = GetOrCreateArchetypeIndex(BuildSignatureFromPayloads(payloads));
                 rowAddress = InsertEntityIntoArchetype(entityId, archetypeIndex, payloads);
             }
             catch (...)
@@ -523,6 +600,7 @@ namespace NGIN::ECS
                 m_archetypes.PopBack();
                 throw;
             }
+            ++m_schemaGeneration;
             return archetypeIndex;
         }
 
@@ -586,7 +664,7 @@ namespace NGIN::ECS
                 const auto* payload = FindPayload(payloads, info.id);
                 if (info.IsEmpty)
                 {
-                    chunk.SetAddedTick(columnIndex, row, m_currentTick);
+                    chunk.SetAddedTick(columnIndex, row, m_currentChangeVersion);
                     chunk.SetChangedTick(columnIndex, row, 0);
                     return;
                 }
@@ -595,7 +673,7 @@ namespace NGIN::ECS
                     throw std::invalid_argument("Missing payload for archetype column.");
                 }
                 ConstructFromPayload(info, chunk.ComponentPtr(columnIndex, row), *payload);
-                chunk.SetAddedTick(columnIndex, row, m_currentTick);
+                chunk.SetAddedTick(columnIndex, row, m_currentChangeVersion);
                 chunk.SetChangedTick(columnIndex, row, 0);
             });
         }
@@ -636,40 +714,20 @@ namespace NGIN::ECS
             auto*      sourceArchetype    = m_archetypes[sourceLocation.ArchetypeIndex].Get();
             auto*      destinationArchetype = m_archetypes[destinationIndex].Get();
             auto*      sourceChunk        = sourceArchetype->GetChunk(sourceLocation.ChunkIndex);
-
-            NGIN::Containers::Vector<NGIN::UIntSize> destinationColumnOrder;
-            NGIN::Containers::Vector<NGIN::UIntSize> relocatedSourceColumns;
-            destinationColumnOrder.Reserve(destinationArchetype->ComponentCount());
-            relocatedSourceColumns.Reserve(destinationArchetype->ComponentCount());
-
-            for (int relocationPass = 0; relocationPass < 2; ++relocationPass)
-            {
-                for (NGIN::UIntSize destinationColumn = 0;
-                     destinationColumn < destinationArchetype->ComponentCount();
-                     ++destinationColumn)
-                {
-                    const auto& destinationInfo = destinationArchetype->ComponentAt(destinationColumn);
-                    const auto sourceColumn = sourceArchetype->FindColumnIndex(destinationInfo.id);
-                    const bool consumesSource =
-                        sourceColumn != kInvalidIndex &&
-                        !destinationInfo.IsEmpty &&
-                        !destinationInfo.CopyConstruct;
-                    if (consumesSource == (relocationPass != 0))
-                    {
-                        destinationColumnOrder.EmplaceBack(destinationColumn);
-                    }
-                }
-            }
+            const auto& transition = GetTransitionPlan(
+                sourceLocation.ArchetypeIndex,
+                destinationIndex);
 
             const auto destinationAddress = destinationArchetype->EmplaceRowInOrder(
                 entityId,
-                destinationColumnOrder,
+                transition.DestinationColumnOrder,
                 [&](Chunk& destinationChunk,
                     NGIN::UIntSize,
                     NGIN::UIntSize destinationRow,
                     NGIN::UIntSize destinationColumn,
                     const ComponentInfo& destinationInfo) {
-                    const auto sourceColumn = sourceArchetype->FindColumnIndex(destinationInfo.id);
+                    const auto sourceColumn =
+                        transition.SourceColumnByDestination[destinationColumn];
                     if (sourceColumn != kInvalidIndex)
                     {
                         if (!destinationInfo.IsEmpty)
@@ -683,7 +741,6 @@ namespace NGIN::ECS
                             else
                             {
                                 destinationInfo.RelocateConstruct(destinationPtr, sourcePtr);
-                                relocatedSourceColumns.EmplaceBack(sourceColumn);
                             }
                         }
 
@@ -704,7 +761,10 @@ namespace NGIN::ECS
                     ConstructFromPayload(destinationInfo,
                                          destinationChunk.ComponentPtr(destinationColumn, destinationRow),
                                          *payload);
-                    destinationChunk.SetAddedTick(destinationColumn, destinationRow, m_currentTick);
+                    destinationChunk.SetAddedTick(
+                        destinationColumn,
+                        destinationRow,
+                        m_currentChangeVersion);
                     destinationChunk.SetChangedTick(destinationColumn, destinationRow, 0);
                 }
             );
@@ -716,7 +776,7 @@ namespace NGIN::ECS
             sourceArchetype->RemoveRowAfterRelocation(
                 sourceLocation.ChunkIndex,
                 sourceLocation.RowIndex,
-                relocatedSourceColumns,
+                transition.RelocatedSourceColumns,
                 [&](EntityId movedEntity, NGIN::UIntSize chunkIndex, NGIN::UIntSize rowIndex) {
                 auto& movedSlot = m_slots[GetEntityIndex(movedEntity)];
                 if (movedEntity == entityId)
@@ -728,18 +788,100 @@ namespace NGIN::ECS
             });
         }
 
+        struct TransitionPlan
+        {
+            NGIN::Containers::Vector<NGIN::UIntSize> DestinationColumnOrder;
+            NGIN::Containers::Vector<NGIN::UIntSize> SourceColumnByDestination;
+            NGIN::Containers::Vector<NGIN::UIntSize> RelocatedSourceColumns;
+        };
+
+        [[nodiscard]] const TransitionPlan& GetTransitionPlan(
+            NGIN::UIntSize sourceIndex,
+            NGIN::UIntSize destinationIndex)
+        {
+            const auto key =
+                (static_cast<NGIN::UInt64>(sourceIndex) << 32U) |
+                static_cast<NGIN::UInt64>(destinationIndex);
+            if (const auto found = m_transitionPlans.find(key);
+                found != m_transitionPlans.end())
+            {
+                return found->second;
+            }
+
+            const auto* source = m_archetypes[sourceIndex].Get();
+            const auto* destination = m_archetypes[destinationIndex].Get();
+            TransitionPlan plan;
+            plan.DestinationColumnOrder.Reserve(destination->ComponentCount());
+            plan.SourceColumnByDestination.Reserve(destination->ComponentCount());
+            for (NGIN::UIntSize column = 0;
+                 column < destination->ComponentCount();
+                 ++column)
+            {
+                plan.SourceColumnByDestination.EmplaceBack(
+                    source->FindColumnIndex(destination->ComponentAt(column).id));
+            }
+            for (int relocationPass = 0; relocationPass < 2; ++relocationPass)
+            {
+                for (NGIN::UIntSize destinationColumn = 0;
+                     destinationColumn < destination->ComponentCount();
+                     ++destinationColumn)
+                {
+                    const auto& info = destination->ComponentAt(destinationColumn);
+                    const auto sourceColumn =
+                        plan.SourceColumnByDestination[destinationColumn];
+                    const bool consumesSource =
+                        sourceColumn != kInvalidIndex &&
+                        !info.IsEmpty &&
+                        !info.CopyConstruct;
+                    if (consumesSource == (relocationPass != 0))
+                    {
+                        plan.DestinationColumnOrder.EmplaceBack(destinationColumn);
+                    }
+                    if (relocationPass == 1 && consumesSource)
+                    {
+                        plan.RelocatedSourceColumns.EmplaceBack(sourceColumn);
+                    }
+                }
+            }
+            return m_transitionPlans.emplace(key, std::move(plan)).first->second;
+        }
+
         void ValidateStructuralMutation() const
         {
-            if (m_iterationDepth != 0)
+            if (m_commandApplication)
+            {
+                return;
+            }
+            if (m_iterationDepth != 0 ||
+                (m_parallelQueries &&
+                 m_parallelIterationDepth.load(std::memory_order_acquire) != 0))
             {
                 throw std::logic_error(
                     "Structural world mutation is not allowed while a query is active; use Commands.");
             }
         }
 
+        void BeginCommandApplication()
+        {
+            if (m_commandApplication)
+            {
+                throw std::logic_error(
+                    "Command application cannot be nested for one world.");
+            }
+            ValidateStructuralMutation();
+            m_commandApplication = true;
+        }
+
+        void EndCommandApplication() noexcept
+        {
+            m_commandApplication = false;
+        }
+
         void ValidateDirectMutation() const
         {
-            if (m_iterationDepth != 0)
+            if (m_iterationDepth != 0 ||
+                (m_parallelQueries &&
+                 m_parallelIterationDepth.load(std::memory_order_acquire) != 0))
             {
                 throw std::logic_error(
                     "Direct mutable world access is not allowed while a query is active.");
@@ -748,6 +890,11 @@ namespace NGIN::ECS
 
         void BeginQueryIteration(bool writes)
         {
+            if (m_parallelQueries)
+            {
+                m_parallelIterationDepth.fetch_add(1, std::memory_order_acq_rel);
+                return;
+            }
             if (writes && m_iterationDepth != 0)
             {
                 throw std::logic_error(
@@ -758,7 +905,17 @@ namespace NGIN::ECS
 
         void EndQueryIteration(bool) noexcept
         {
+            if (m_parallelQueries)
+            {
+                m_parallelIterationDepth.fetch_sub(1, std::memory_order_acq_rel);
+                return;
+            }
             --m_iterationDepth;
+        }
+
+        void SetParallelQueries(bool enabled) noexcept
+        {
+            m_parallelQueries = enabled;
         }
 
         [[nodiscard]] const NGIN::Containers::Vector<NGIN::Memory::Scoped<Archetype>>&
@@ -773,12 +930,21 @@ namespace NGIN::ECS
         NGIN::Containers::Vector<NGIN::Memory::Scoped<Archetype>>    m_archetypes;
         NGIN::Containers::FlatHashMap<ArchetypeSignature, UIntSize>  m_archIndex;
         NGIN::Containers::FlatHashMap<TypeId, ComponentInfo>         m_componentRegistry;
-        NGIN::UInt64                                                 m_currentTick {1};
-        NGIN::UInt64                                                 m_previousTick {0};
+        std::unordered_map<NGIN::UInt64, TransitionPlan>             m_transitionPlans;
+        NGIN::UInt64                                                 m_currentChangeVersion {1};
+        NGIN::UInt64                                                 m_previousChangeVersion {0};
+        NGIN::UInt64                                                 m_schemaGeneration {1};
         NGIN::UIntSize                                               m_iterationDepth {0};
+        std::atomic<NGIN::UIntSize>                                  m_parallelIterationDepth {0};
+        bool                                                         m_parallelQueries {false};
+        bool                                                         m_commandApplication {false};
 
         template<typename... Terms>
         friend class Query;
         friend struct detail::WorldTestAccess;
+        friend class Schedule;
+        friend class Commands;
+        friend class ParallelExecutor;
+        friend class DeterministicParallelExecutor;
     };
 }// namespace NGIN::ECS

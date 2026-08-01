@@ -1,48 +1,68 @@
-# Storage Model
+# How Storage Works
 
-`NGIN.ECS` groups entities by component signature. Each signature owns one or
-more fixed-capacity chunks, and each non-tag component has a separate
-structure-of-arrays column.
+You can use NGIN.ECS without knowing its storage internals. Read this page when
+you are tuning data layout, investigating invalidation, or choosing component
+boundaries.
 
-For an archetype containing `Position`, `Velocity`, and `Player`, storage is
-conceptually:
+## Archetypes And Chunks
+
+Entities with the same set of component types share an archetype. Each
+archetype stores rows in fixed-capacity chunks, with one contiguous column per
+non-tag component.
+
+For entities containing `Position`, `Velocity`, and the empty `Player` tag:
 
 ```text
-entities:          E0 E1 E2 ...
-Position:          P0 P1 P2 ...
-Velocity:          V0 V1 V2 ...
-Player data:       <none; empty tag>
-added ticks:       one column per component
-changed ticks:     one column per component
+entity IDs       E0 E1 E2 ...
+Position         P0 P1 P2 ...
+Velocity         V0 V1 V2 ...
+Player           no data column
+added versions   one column per component
+changed versions one column per component
 ```
 
-The default target is 64 KiB of row/component/tick capacity per chunk.
-An oversized row receives capacity one. Empty tags allocate only tick columns.
-Chunk size and allocator customization are not public 0.2.x features.
+This structure-of-arrays layout lets a movement query stream through the two
+columns it needs without loading unrelated component data.
 
-## Transitions
+Chunks target 64 KiB of entity, component, and version capacity. A row too
+large for that target gets a one-row chunk.
 
-Spawn constructs a complete destination row before publishing its entity
-location. Add/remove migration constructs the complete destination before
-removing the source. Existing ticks are copied to the destination; a newly
-added component receives the current added tick.
+## Structural Changes
 
-Despawn and source removal use swap removal. If the last row moves into the
-removed slot, every component and tick column moves together and the entity
-location is updated. Empty chunks are removed, and moving a chunk updates all
-affected locations.
+Adding or removing a component moves an entity between archetypes. NGIN.ECS:
 
-Supported relocation is non-throwing. Potentially throwing source moves are
-avoided when a copy is available, and unsupported component contracts are
-compile-time errors. Destination construction failures roll back completed
-columns and leave the source row valid.
+1. constructs the complete destination row;
+2. publishes the new location; and
+3. removes the old row.
 
-## Invalidation
+Existing change versions travel with their components. A newly added component
+gets the current added version.
 
-Spawn, despawn, add, remove, and clear can invalidate all stored component
-pointers, references, and views. `Set` and in-place writes do not structurally
-relocate the row.
+Removal uses swap removal: the last row may move into the hole. Entity
+locations and all component/version columns move together. Empty chunks are
+removed.
 
-Storage classes under `NGIN/ECS/Detail` are implementation details. They may be
-installed because public templates depend on them, but users must not construct
-or mutate chunks/archetypes directly.
+If destination construction throws, completed destination columns are rolled
+back and the source row remains valid. The [component requirements](ComponentRequirements.md)
+make relocation itself non-throwing.
+
+## What Invalidates References?
+
+Assume that spawn, batch spawn, despawn, add, remove, and clear can invalidate
+all component pointers, references, rows, chunks, and spans.
+
+In-place writes and `Set` do not change the row's structure, but query-derived
+references are still callback-scoped and must not escape iteration.
+
+## Query Plans
+
+Queries cache matching archetypes and component-column positions. Creating a
+new archetype or calling `World::Clear` advances the world's schema generation;
+cached plans notice and refresh automatically.
+
+Dense queries iterate physical rows directly. Typed chunk spans expose the
+contiguous columns for high-throughput loops. See [Queries](Queries.md).
+
+Types under `NGIN/ECS/Detail` implement this model. They may be installed
+because public templates depend on them, but they are not public extension
+points.

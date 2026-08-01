@@ -104,6 +104,10 @@ ngin_ecs_expect_compile_failure(
   ReadOnlyWrite
   ReadOnlyWrite.cpp
   "read-only|const|assign")
+ngin_ecs_expect_compile_failure(
+  AmbiguousEach
+  AmbiguousEach.cpp
+  "Schedule::Each requires a non-generic callable")
 
 add_library(ngin_ecs_test_config INTERFACE)
 target_link_libraries(ngin_ecs_test_config INTERFACE NGIN::ECS)
@@ -118,7 +122,8 @@ set(ECS_TEST_SOURCES
   ECS/LifecycleTests.cpp
   ECS/QueryBasicTests.cpp
   ECS/RandomizedWorldTests.cpp
-  ECS/SchedulerTests.cpp
+  ECS/ScheduleTests.cpp
+  ECS/SimulationTests.cpp
   ECS/TypeRegistryTests.cpp
   ECS/WorldSpawnSoATests.cpp
 )

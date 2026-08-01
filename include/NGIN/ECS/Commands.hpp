@@ -150,6 +150,7 @@ namespace NGIN::ECS
                 throw std::logic_error("Commands::Flush cannot be called reentrantly.");
             }
 
+            world.BeginCommandApplication();
             m_flushing = true;
             NGIN::UIntSize index = 0;
             try
@@ -170,12 +171,14 @@ namespace NGIN::ECS
                 m_records.Clear();
                 InvalidateDeferredEntities();
                 m_flushing = false;
+                world.EndCommandApplication();
                 throw;
             }
 
             m_records.Clear();
             InvalidateDeferredEntities();
             m_flushing = false;
+            world.EndCommandApplication();
         }
 
         [[nodiscard]] NGIN::UIntSize Size() const noexcept
