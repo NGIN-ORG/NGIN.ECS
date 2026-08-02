@@ -746,6 +746,12 @@ namespace NGIN::ECS
         inline constexpr bool IsEachOptionalArgV<OptionalComponent<T>> = true;
 
         template<typename Arg>
+        inline constexpr bool IsEachResourceArgV = false;
+
+        template<typename T>
+        inline constexpr bool IsEachResourceArgV<Resource<T>> = true;
+
+        template<typename Arg>
         struct EachOptionalTerm;
 
         template<typename T>
@@ -784,6 +790,10 @@ namespace NGIN::ECS
                 {
                     return BuildEachTypeList<Traits, Index + 1, Terms...>();
                 }
+                else if constexpr (IsEachResourceArgV<Arg>)
+                {
+                    return BuildEachTypeList<Traits, Index + 1, Terms...>();
+                }
                 else if constexpr (IsEachOptionalArgV<Arg>)
                 {
                     using Term = typename EachOptionalTerm<Arg>::Type;
@@ -798,12 +808,71 @@ namespace NGIN::ECS
         }
 
         template<typename Arg>
+        struct EachPreboundArg
+        {
+            using Type = std::nullptr_t;
+
+            [[nodiscard]] static Type Create(const RunContext&) noexcept
+            {
+                return nullptr;
+            }
+        };
+
+        template<typename T>
+        struct EachPreboundArg<Resource<T>>
+        {
+            using Type = Resource<T>;
+
+            [[nodiscard]] static Type Create(const RunContext& context)
+            {
+                if (!context.Resources)
+                {
+                    throw std::logic_error(
+                            "Resource parameters require a Simulation resource store.");
+                }
+                return Type {context.Resources->template Get<T>()};
+            }
+        };
+
+        template<typename Traits, std::size_t... Indices>
+        [[nodiscard]] auto MakeEachPreboundArgs(
+                const RunContext& context,
+                std::index_sequence<Indices...>)
+        {
+            return std::tuple<typename EachPreboundArg<
+                    typename Traits::template ArgNType<Indices>>::Type...> {
+                    EachPreboundArg<
+                            typename Traits::template ArgNType<Indices>>::Create(context)...};
+        }
+
+        template<typename Arg>
+        void DescribeEachArg(SystemDescriptor& descriptor)
+        {
+            if constexpr (IsEachResourceArgV<Arg>)
+            {
+                SystemParamBinder<Arg>::Describe(descriptor);
+            }
+        }
+
+        template<typename Traits, std::size_t... Indices>
+        void DescribeEachArgs(SystemDescriptor& descriptor,
+                              std::index_sequence<Indices...>)
+        {
+            (DescribeEachArg<
+                     typename Traits::template ArgNType<Indices>>(descriptor),
+             ...);
+            SortUnique(descriptor.ResourceReads);
+            SortUnique(descriptor.ResourceWrites);
+        }
+
+        template<typename Arg>
         struct EachArgBinder
         {
-            template<typename Row>
+            template<typename Row, typename Bound>
             [[nodiscard]] static decltype(auto) Get(
-                Row& row,
-                const RunContext&)
+                    Row& row,
+                    const RunContext&,
+                    Bound&)
             {
                 using Component = std::remove_cvref_t<Arg>;
                 return row.template Get<Component>();
@@ -813,8 +882,11 @@ namespace NGIN::ECS
         template<>
         struct EachArgBinder<EntityId>
         {
-            template<typename Row>
-            [[nodiscard]] static EntityId Get(Row& row, const RunContext&)
+            template<typename Row, typename Bound>
+            [[nodiscard]] static EntityId Get(
+                    Row& row,
+                    const RunContext&,
+                    Bound&)
             {
                 return row.Entity();
             }
@@ -823,22 +895,37 @@ namespace NGIN::ECS
         template<typename T>
         struct EachArgBinder<OptionalComponent<T>>
         {
-            template<typename Row>
+            template<typename Row, typename Bound>
             [[nodiscard]] static OptionalComponent<T> Get(
-                Row& row,
-                const RunContext&)
+                    Row& row,
+                    const RunContext&,
+                    Bound&)
             {
                 return OptionalComponent<T> {row.template TryGet<T>()};
+            }
+        };
+
+        template<typename T>
+        struct EachArgBinder<Resource<T>>
+        {
+            template<typename Row>
+            [[nodiscard]] static Resource<T> Get(
+                    Row&,
+                    const RunContext&,
+                    Resource<T>& resource) noexcept
+            {
+                return resource;
             }
         };
 
         template<>
         struct EachArgBinder<const RunContext&>
         {
-            template<typename Row>
+            template<typename Row, typename Bound>
             [[nodiscard]] static const RunContext& Get(
-                Row&,
-                const RunContext& context)
+                    Row&,
+                    const RunContext& context,
+                    Bound&)
             {
                 return context;
             }
@@ -847,10 +934,11 @@ namespace NGIN::ECS
         template<>
         struct EachArgBinder<const FrameInfo&>
         {
-            template<typename Row>
+            template<typename Row, typename Bound>
             [[nodiscard]] static const FrameInfo& Get(
-                Row&,
-                const RunContext& context)
+                    Row&,
+                    const RunContext& context,
+                    Bound&)
             {
                 return context.Frame;
             }
@@ -859,10 +947,11 @@ namespace NGIN::ECS
         template<>
         struct EachArgBinder<const FixedStepInfo&>
         {
-            template<typename Row>
+            template<typename Row, typename Bound>
             [[nodiscard]] static const FixedStepInfo& Get(
-                Row&,
-                const RunContext& context)
+                    Row&,
+                    const RunContext& context,
+                    Bound&)
             {
                 if (!context.IsFixedStep)
                 {
@@ -873,15 +962,19 @@ namespace NGIN::ECS
             }
         };
 
-        template<typename Callable, typename Traits, typename Row, std::size_t... Indices>
+        template<typename Callable, typename Traits, typename Row,
+                 typename BoundArgs, std::size_t... Indices>
         void InvokeEach(
-            Callable& callable,
-            Row& row,
-            const RunContext& context,
-            std::index_sequence<Indices...>)
+                Callable&         callable,
+                Row&              row,
+                const RunContext& context,
+                BoundArgs&        boundArgs,
+                std::index_sequence<Indices...>)
         {
             callable(EachArgBinder<
-                typename Traits::template ArgNType<Indices>>::Get(row, context)...);
+                     typename Traits::template ArgNType<Indices>>::Get(row,
+                                                                       context,
+                                                                       std::get<Indices>(boundArgs))...);
         }
 
         template<typename Callable, typename... Terms>
@@ -901,6 +994,9 @@ namespace NGIN::ECS
             const auto& metadata = StaticQueryMetadata<Terms...>();
             AppendUnique(descriptor.Reads, metadata.Reads);
             AppendUnique(descriptor.Writes, metadata.Writes);
+            DescribeEachArgs<Traits>(
+                    descriptor,
+                    std::make_index_sequence<Traits::NUM_ARGS> {});
             auto fn = std::make_shared<Fn>(std::forward<Callable>(callable));
             auto plan = std::make_shared<QueryPlan<Terms...>>();
             auto runtimeStats = std::make_shared<RuntimeQueryStats>();
@@ -912,12 +1008,16 @@ namespace NGIN::ECS
                     const RunContext& context,
                     NGIN::UInt64 sinceChangeVersion) {
                     Query<Terms...> query {world, sinceChangeVersion, plan};
-                    query.ForEach([&](auto row) {
-                        InvokeEach<Fn, Traits>(
-                            *fn,
-                            row,
+                    auto            boundArgs = MakeEachPreboundArgs<Traits>(
                             context,
                             std::make_index_sequence<Traits::NUM_ARGS> {});
+                    query.ForEach([&](auto row) {
+                        InvokeEach<Fn, Traits>(
+                                *fn,
+                                row,
+                                context,
+                                boundArgs,
+                                std::make_index_sequence<Traits::NUM_ARGS> {});
                     });
                     const auto& stats = query.LastRunStats();
                     runtimeStats->MatchedArchetypes.store(
@@ -938,16 +1038,20 @@ namespace NGIN::ECS
                     WorkerPool& workers,
                     NGIN::UIntSize minimumRows) {
                     Query<Terms...> query {world, sinceChangeVersion, plan};
+                    auto            boundArgs = MakeEachPreboundArgs<Traits>(
+                            context,
+                            std::make_index_sequence<Traits::NUM_ARGS> {});
                     query.ForEachParallel(
-                        workers,
-                        minimumRows,
-                        [&](auto row) {
-                            InvokeEach<Fn, Traits>(
-                                *fn,
-                                row,
-                                context,
-                                std::make_index_sequence<Traits::NUM_ARGS> {});
-                        });
+                            workers,
+                            minimumRows,
+                            [&](auto row) {
+                                InvokeEach<Fn, Traits>(
+                                        *fn,
+                                        row,
+                                        context,
+                                        boundArgs,
+                                        std::make_index_sequence<Traits::NUM_ARGS> {});
+                            });
                     const auto& stats = query.LastRunStats();
                     runtimeStats->MatchedArchetypes.store(
                         stats.MatchedArchetypes,

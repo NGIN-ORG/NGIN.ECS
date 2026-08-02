@@ -158,6 +158,39 @@ TEST_CASE("Resources conflict and local state belongs to one system",
     CHECK(simulation.GetResource<Counter>().Value == 39);
 }
 
+TEST_CASE("Each binds resources once and supports parallel chunk reads",
+          "[ECS][Simulation][Each][Resources][ParallelChunks]")
+{
+    NGIN::ECS::Simulation simulation {
+            NGIN::ECS::SimulationConfig {
+                    .Execution           = NGIN::ECS::ExecutionMode::Parallel,
+                    .ParallelWorkerCount = 4,
+                    .FixedDeltaTime      = 0.0}};
+    simulation.InsertResource(Rules {.Increment = 7});
+    simulation.ReserveEntities(10000);
+    simulation.ReserveArchetype<Position>(10000);
+    const auto entities = simulation.SpawnBatch(10000, Position {1});
+
+    auto&      update = simulation.Schedule(NGIN::ECS::Update);
+    const auto apply  = update.Each(
+            "Apply rules",
+            [](Position& position, NGIN::ECS::Resource<const Rules> rules) {
+                position.Value += rules->Increment;
+            });
+    update.SetIterationPolicy(
+            apply,
+            NGIN::ECS::IterationPolicy::ParallelChunks,
+            1);
+    update.Build();
+
+    CHECK(update.SystemResourceReadCount(apply) == 1U);
+    CHECK(update.SystemResourceWriteCount(apply) == 0U);
+    (void) simulation.Step({.DeltaTime = 0.0});
+    CHECK(simulation.Get<Position>(entities[0]).Value == 8);
+    CHECK(simulation.Get<Position>(entities[5000]).Value == 8);
+    CHECK(simulation.Get<Position>(entities[9999]).Value == 8);
+}
+
 TEST_CASE("Buffered and immediate events have distinct visibility",
           "[ECS][Simulation][Events]")
 {

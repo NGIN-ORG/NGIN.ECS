@@ -3,8 +3,9 @@
 A system is a named piece of work. A `Schedule` reads its parameter types,
 figures out dependencies, and runs compatible systems together.
 
-Start with `Each` for per-entity logic. Use `System` when you need a query,
-commands, resources, local state, or events.
+Start with `Each` for per-entity logic. It can also read shared resources while
+iterating. Use `System` when you need an explicit query, commands, mutable
+resource coordination, local state, or events.
 
 ## Per-Entity Logic With `Each`
 
@@ -26,6 +27,7 @@ SystemId move = update.Each<Without<Frozen>>(
 | `T&` | write component `T` |
 | `const T&` | read component `T` |
 | `OptionalComponent<T>` | optional read of `T` |
+| `Resource<T>` / `Resource<const T>` | write/read shared resource `T` |
 | `EntityId` | current entity |
 | `FrameInfo`, `FixedStepInfo`, `RunContext` | execution context |
 
@@ -167,8 +169,10 @@ back to the serial loop.
 
 The same callable object can run concurrently, so mutable captures must be
 thread-safe. Each worker writes separate chunks, but captured globals and
-external containers are still your responsibility. Structural commands and
-events are intentionally not parameters of `Each`.
+external containers are still your responsibility. Resources are resolved once
+per run rather than once per entity. A mutable `Resource<T>` is shared by every
+chunk, so synchronize it or prefer an immutable `Resource<const T>`.
+Structural commands and events are intentionally not parameters of `Each`.
 
 ## See What The Schedule Built
 
