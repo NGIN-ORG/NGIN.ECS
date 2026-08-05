@@ -98,7 +98,7 @@ target_include_directories(NGIN.ECS
 
 target_link_libraries(NGIN.ECS
   PUBLIC
-    NGIN::Base
+    NGIN::Base::Foundation
 )
 
 # Platform and export macros
