@@ -4,7 +4,7 @@
 #include <NGIN/ECS/Entity.hpp>
 #include <NGIN/ECS/Detail/Archetype.hpp>
 #include <NGIN/ECS/TypeRegistry.hpp>
-#include <NGIN/Containers/HashMap.hpp>
+#include <NGIN/Containers/FlatHashMap.hpp>
 #include <NGIN/Containers/Vector.hpp>
 
 #include <array>
