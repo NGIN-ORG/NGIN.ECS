@@ -49,10 +49,10 @@ and then for a sibling `NGIN.Base` source directory.
 Declare the package directly on the project:
 
 ```xml
-<Project Name="MyGame" Type="Application">
-  <Dependencies><Package Name="NGIN.ECS" Compatible="0.4" /></Dependencies>
+<Executable Name="MyGame">
+  <Uses><Package Name="NGIN.ECS" Version="0.4" /></Uses>
   <Build><Source Include="src/**/*.cpp" /></Build>
-</Project>
+</Executable>
 ```
 
 The workspace must provide local sources or providers for `NGIN.Base` and
