@@ -125,3 +125,83 @@ and stayed within the serial reference time.
 
 Treat every figure here as a reference for reproducing the test—not a promise
 for unrelated hardware.
+
+## Linux Transition Optimization Run
+
+On 2026-11-24, the add/remove optimization was measured on an Intel Core
+i7-13700KF running Linux 6.18.58.1 under WSL2, with GCC 15.2.0 and Release
+`-O3 -DNDEBUG`. Both builds used the same NGIN.Base Foundation
+(`276f2548402d7eba445cfb686cc40798eb9440e9`) and the EnTT revision above.
+The ECS baseline was `95b1c6e3f9052d7e4e58c9a41bc4241bd34eb491`.
+
+Each process ran 262,144 entities with one warmup and 15 measured samples.
+Runs were pinned to logical CPU 22 in baseline, optimized, optimized,
+baseline order. The table reports the midpoint of the two process medians
+for each build in nanoseconds per operation. All comparison checksums matched.
+
+| Scenario | Baseline | Optimized | Change |
+| --- | ---: | ---: | ---: |
+| NGIN.ECS add/remove | 34.183 | 20.790 | −39.2% |
+| EnTT add/remove | 5.721 | 5.647 | −1.3% |
+| NGIN.ECS two-component lookup | 5.088 | 4.433 | −12.9% |
+| NGIN.ECS fragmented movement | 1.016 | 0.986 | −3.0% |
+| NGIN.ECS rare conjunction | 0.505 | 0.504 | −0.2% |
+| NGIN.ECS excluding a 95% majority | 0.653 | 0.670 | +2.5% |
+| NGIN.ECS overlapping queries | 0.849 | 0.842 | −0.8% |
+| NGIN.ECS wide-component iteration | 8.222 | 8.381 | +1.9% |
+| NGIN.ECS mixed seven-system update | 1.501 | 1.861 | +24.0% |
+
+The gap to EnTT on add/remove narrowed from 5.98× to 3.68×. The transition
+checksum was `1146166297654984704`, and the benchmark flagged none of the
+four runs as noisy for that scenario. A CPU-time instruction-pointer profile
+of the two-component transition loop attributed 322 of 771 baseline samples
+to row migration and swap removal, and 220 to the two transition lookups.
+After combining those lookups into one flat hash map lookup, 85 of 618 samples
+were in the lookup path. The update also removed integer division from chunk
+selection and skipped trivial destructor calls.
+
+A separate 262,144-entity run kept a nontrivial move-only component while
+alternately removing and adding a third component. That run used the same
+warmup and sample counts and improved from 38.50 to 24.63 ns/op. It verified
+every component value at the end, checked the number of live components
+after each sample, and checked for leaks after destroying the world. The
+final checksum matched at `68724195328`.
+Focused tests also covered cached type collisions, clearing a populated
+transition cache, and retrying after a component copy throws.
+
+The benchmark flagged the two-component lookup and mixed update as noisy in
+all four comparison processes. The mixed update was repeated on its own with
+nine warmups and 81 measured samples per process. The benchmark still flagged
+those runs as noisy, and the regression seen in the full run did not recur.
+The isolated mixed workload measured 1.479 to 1.342 ns/op, a control checking
+the migrated row layout measured 1.373 to 1.361 ns/op, and a control spawning
+the same component sets directly measured 1.346 to 1.371 ns/op. Checksums
+matched across the controls. The original population path produced equal
+signatures, chunk occupancies, and row order across builds.
+
+To repeat the matched comparison from the NGIN workspace root, select GCC
+15.2.0 as `CXX` and adjust the CPU number for the host:
+
+```bash
+ecs=Dependencies/NGIN/NGIN.ECS
+baseline_dir=build/ecs-comparison-source
+mkdir -p "$baseline_dir/NGIN.ECS" build/ecs-comparison-results
+ln -sfn "$(realpath Dependencies/NGIN/NGIN.Base)" "$baseline_dir/NGIN.Base"
+git -C "$ecs" archive 95b1c6e3f9052d7e4e58c9a41bc4241bd34eb491 |
+  tar -x -C "$baseline_dir/NGIN.ECS"
+
+cmake -G Ninja -S "$baseline_dir/NGIN.ECS" -B build/ecs-comparison-baseline \
+  -DCMAKE_BUILD_TYPE=Release -DNGIN_ECS_BUILD_COMPARISON_BENCHMARKS=ON
+cmake -G Ninja -S "$ecs" -B build/ecs-comparison-optimized \
+  -DCMAKE_BUILD_TYPE=Release -DNGIN_ECS_BUILD_COMPARISON_BENCHMARKS=ON
+cmake --build build/ecs-comparison-baseline --target ECSComparisonBenchmarks
+cmake --build build/ecs-comparison-optimized --target ECSComparisonBenchmarks
+
+run=0
+for variant in baseline optimized optimized baseline; do
+  run=$((run + 1))
+  taskset -c 22 "build/ecs-comparison-$variant/benchmarks/ECSComparisonBenchmarks" \
+    --entities 262144 --warmup 1 --iterations 15 \
+    > "build/ecs-comparison-results/$run-$variant.txt"
+done
+```

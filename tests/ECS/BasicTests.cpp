@@ -13,6 +13,13 @@ namespace
     {
         int Value {0};
     };
+
+    struct Velocity
+    {
+        int Value {0};
+    };
+
+    struct Tag {};
 }
 
 static_assert(std::is_same_v<
@@ -42,4 +49,23 @@ TEST_CASE("Umbrella header exposes the ECS", "[ECS][Basic]")
     });
 
     CHECK(observed == 7);
+}
+
+TEST_CASE("Clearing a world discards its component transitions", "[ECS][Basic]")
+{
+    NGIN::ECS::World world;
+    const auto first = world.Spawn(Position {7});
+    world.Add<Velocity>(first, Velocity {3});
+    CHECK(world.Remove<Velocity>(first));
+
+    world.Clear();
+    const auto second = world.Spawn(Position {9}, Tag {});
+    world.Add<Velocity>(second, Velocity {4});
+    CHECK(world.Get<Position>(second).Value == 9);
+    CHECK(world.Get<Velocity>(second).Value == 4);
+    CHECK(world.Has<Tag>(second));
+
+    CHECK(world.Remove<Velocity>(second));
+    CHECK(world.Get<Position>(second).Value == 9);
+    CHECK(world.Has<Tag>(second));
 }

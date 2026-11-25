@@ -258,6 +258,17 @@ TEST_CASE("Failed migration does not consume existing move-only components",
         CHECK_FALSE(world.Has<ThrowingCopy>(entity));
         REQUIRE(world.Get<MoveOnly>(entity).Value != nullptr);
         CHECK(*world.Get<MoveOnly>(entity).Value == 17);
+
+        world.Add<ThrowingCopy>(entity, added);
+        CHECK(world.Get<ThrowingCopy>(entity).Value == 9);
+        CHECK(world.Remove<ThrowingCopy>(entity));
+
+        ThrowingCopy::Throw = true;
+        CHECK_THROWS_AS(world.Add<ThrowingCopy>(entity, added), std::runtime_error);
+        ThrowingCopy::Throw = false;
+        CHECK_FALSE(world.Has<ThrowingCopy>(entity));
+        REQUIRE(world.Get<MoveOnly>(entity).Value != nullptr);
+        CHECK(*world.Get<MoveOnly>(entity).Value == 17);
     }
 
     CHECK(MoveOnly::Alive == 0);

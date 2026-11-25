@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <NGIN/ECS/TypeRegistry.hpp>
+#include <NGIN/ECS/World.hpp>
 
 namespace
 {
@@ -35,6 +36,12 @@ namespace
             return 42;
         }
     };
+}
+
+template<>
+NGIN::ECS::TypeId NGIN::ECS::GetTypeId<OtherType>() noexcept
+{
+    return GetTypeId<PODType>();
 }
 
 TEST_CASE("Type IDs are unique", "[ECS][TypeRegistry]")
@@ -91,4 +98,23 @@ TEST_CASE("Injected type ID collisions reject incompatible metadata",
     CHECK(NGIN::ECS::detail::ComponentMetadataCompatible(first, same));
     CHECK_FALSE(
         NGIN::ECS::detail::ComponentMetadataCompatible(first, collision));
+}
+
+TEST_CASE("Cached component additions still reject type ID collisions",
+          "[ECS][TypeRegistry]")
+{
+    NGIN::ECS::World world;
+    const auto first = world.Spawn();
+    const auto second = world.Spawn();
+    world.Add<PODType>(first, PODType {7, 3.0f});
+
+    CHECK_FALSE(world.Remove<PODType>(second));
+    CHECK_THROWS_AS(world.Add<OtherType>(second, OtherType {9.0}), std::logic_error);
+    CHECK_FALSE(world.Has<PODType>(second));
+    CHECK(world.Get<PODType>(first).a == 7);
+
+    world.Add<PODType>(second, PODType {8, 5.0f});
+    CHECK(world.Get<PODType>(second).a == 8);
+    CHECK(world.Remove<PODType>(first));
+    CHECK_THROWS_AS(world.Add<PODType>(second, PODType {}), std::invalid_argument);
 }

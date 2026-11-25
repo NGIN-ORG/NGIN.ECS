@@ -23,7 +23,7 @@ namespace NGIN::ECS
         inline constexpr NGIN::UInt64 kEntityIndexMask       = (NGIN::UInt64(1) << kEntityIndexBits) - 1ULL;
         inline constexpr NGIN::UInt64 kEntityGenerationMask  = (NGIN::UInt64(1) << kEntityGenerationBits) - 1ULL;
         inline constexpr NGIN::UInt64 kEntityGenerationShift = kEntityIndexBits;
-    }
+    }// namespace detail
 
     struct EntityId final
     {
@@ -62,21 +62,20 @@ namespace NGIN::ECS
     [[nodiscard]] inline constexpr NGIN::UInt32 GetEntityGeneration(EntityId id) noexcept
     {
         return static_cast<NGIN::UInt32>(
-            (id.PackedValue() >> detail::kEntityGenerationShift) & detail::kEntityGenerationMask);
+                (id.PackedValue() >> detail::kEntityGenerationShift) & detail::kEntityGenerationMask);
     }
 
     namespace detail
     {
         [[nodiscard]] inline constexpr EntityId MakeEntityId(
-            NGIN::UInt64 index,
-            NGIN::UInt32 generation) noexcept
+                NGIN::UInt64 index,
+                NGIN::UInt32 generation) noexcept
         {
             return EntityId {
-                (static_cast<NGIN::UInt64>(generation) << kEntityGenerationShift) |
-                (index & kEntityIndexMask)
-            };
+                    (static_cast<NGIN::UInt64>(generation) << kEntityGenerationShift) |
+                    (index & kEntityIndexMask)};
         }
-    }
+    }// namespace detail
 
     [[nodiscard]] inline constexpr bool IsNull(EntityId id) noexcept
     {
@@ -89,9 +88,9 @@ namespace NGIN::ECS
     public:
         EntityAllocator() = default;
 
-        [[nodiscard]] EntityId Create();
-        void                    Destroy(EntityId id);
-        [[nodiscard]] bool      IsAlive(EntityId id) const noexcept;
+        [[nodiscard]] EntityId     Create();
+        void                       Destroy(EntityId id);
+        [[nodiscard]] bool         IsAlive(EntityId id) const noexcept;
         [[nodiscard]] NGIN::UInt64 AliveCount() const noexcept { return m_aliveCount; }
 
         void Reserve(NGIN::UIntSize capacity);
@@ -126,4 +125,3 @@ struct std::hash<NGIN::ECS::EntityId>
         return std::hash<NGIN::UInt64> {}(entity.PackedValue());
     }
 };
-

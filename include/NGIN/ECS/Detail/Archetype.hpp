@@ -444,7 +444,7 @@ namespace NGIN::ECS
         void DestroyElement(NGIN::UIntSize columnIndex, NGIN::UIntSize row) noexcept
         {
             auto& column = m_columns[columnIndex];
-            if (column.Info.IsEmpty || !column.Info.Destroy || row >= m_count)
+            if (column.Info.IsEmpty || column.Info.IsPOD || !column.Info.Destroy || row >= m_count)
             {
                 return;
             }
@@ -483,14 +483,10 @@ namespace NGIN::ECS
                 return;
             }
 
-            void* destination = ComponentPtr(columnIndex, destinationRow);
-            void* source      = ComponentPtr(columnIndex, sourceRow);
-            if (!destination || !source)
-            {
-                return;
-            }
-
-            column.Info.RelocateConstruct(destination, source);
+            auto* data = static_cast<std::byte*>(column.Data);
+            column.Info.RelocateConstruct(
+                data + destinationRow * column.Info.Size,
+                data + sourceRow * column.Info.Size);
         }
 
         [[nodiscard]] static NGIN::UIntSize CheckedMultiply(NGIN::UIntSize left,
@@ -810,14 +806,19 @@ namespace NGIN::ECS
 
         [[nodiscard]] std::pair<NGIN::UIntSize, Chunk*> EnsureChunkWithRoom()
         {
-            for (NGIN::UIntSize offset = 0; offset < m_chunks.Size(); ++offset)
+            const auto chunkCount = m_chunks.Size();
+            auto index = m_nextChunkWithRoom;
+            for (NGIN::UIntSize tried = 0; tried < chunkCount; ++tried)
             {
-                const auto index =
-                    (m_nextChunkWithRoom + offset) % m_chunks.Size();
-                if (m_chunks[index]->HasRoom())
+                auto* chunk = m_chunks[index].Get();
+                if (chunk->HasRoom())
                 {
                     m_nextChunkWithRoom = index;
-                    return {index, m_chunks[index].Get()};
+                    return {index, chunk};
+                }
+                if (++index == chunkCount)
+                {
+                    index = 0;
                 }
             }
 
