@@ -19,6 +19,17 @@ The scheduled system remembers its own last successful change version. If it
 is skipped or fails, that baseline stays put, so changes are not accidentally
 missed on its next run.
 
+A scheduled filter also tracks the order of stages inside a change boundary.
+For example, if an observer runs before a writer in `Update`, the observer
+sees that write on its next run, even when the writer only ran once.
+Deferred commands become visible after playback. Skipping or failing a system
+keeps its previous baseline. The public change version and the event boundary
+remain shared across `Update` and `PostUpdate`.
+
+A filter such as `Query<Changed<Position>>` reads change metadata and therefore
+conflicts with writers of `Position`. Add `Read<Position>` when the callback also
+needs the value.
+
 ## What Counts As Changed?
 
 - Spawn and `Add` mark a component as added.

@@ -100,6 +100,13 @@ namespace NGIN::ECS
         [[nodiscard]] NGIN::UInt32 GenerationAtIndex(NGIN::UInt64 index) const noexcept;
 
     private:
+        friend class World;
+
+        [[nodiscard]] NGIN::UIntSize RequiredCapacity(NGIN::UIntSize count) const;
+
+        // The caller reserves space for the whole batch before publishing rows.
+        void CreateBatch(NGIN::Containers::Vector<EntityId>& output, NGIN::UIntSize count) noexcept;
+
         enum class SlotState : NGIN::UInt8
         {
             Free,

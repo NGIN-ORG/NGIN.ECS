@@ -126,12 +126,19 @@ TEST_CASE("Signature canonicalization", "[ECS][Archetype]")
 
 TEST_CASE("Chunk construction releases every partial allocation", "[ECS][Archetype][Failure]")
 {
-    constexpr NGIN::UIntSize allocationCount = 8;
+    AllocationState successful;
+    const auto components = TestComponents();
+    {
+        NGIN::ECS::Chunk chunk(components, 4, successful.Resource());
+    }
+    REQUIRE(successful.Live.empty());
+    REQUIRE_FALSE(successful.MetadataMismatch);
+    const auto allocationCount = successful.Calls;
+    REQUIRE(allocationCount == 3); // One tick block and two non-tag columns.
     for (NGIN::UIntSize failAt = 0; failAt < allocationCount; ++failAt)
     {
         AllocationState state;
         state.FailAt = failAt;
-        const auto components = TestComponents();
 
         CHECK_THROWS_AS(
             NGIN::ECS::Chunk(components, 4, state.Resource()),

@@ -28,6 +28,16 @@ cmake --build build/ngin-ecs-benchmarks --target ECSBenchmarks
 Each record reports minimum, median, p90, operation count, and a checksum. Use
 the median for the normal comparison and p90 to spot noisy or unstable runs.
 
+### Focused workloads
+
+- `ngin.schedule.query.any` runs a scheduled query 10,000 times against 256
+  matching archetypes. The first chunk has a match.
+- `ngin.query.changed.sparse` counts one changed row in 100,000 rows 128 times.
+- `ngin.schedule.parallel_chunks.fragmented` runs 64 updates across 1,024
+  one-row archetypes on eight workers and verifies every final position.
+- `ngin.spawn.batch` creates 100,000 entities with two data components and a
+  tag. The measurement includes world construction and teardown.
+
 ## EnTT Comparison
 
 `ECSComparisonBenchmarks` runs matched NGIN.ECS and EnTT workloads in the same
@@ -256,3 +266,26 @@ Each result is the median of four process medians. EnTT timings come from
 the same processes as the modified ECS. All comparison checksums matched
 across libraries and builds. Some checksums only count entities, so the
 lifecycle and change detection tests also verify values and versions.
+
+## Scheduled queries, change filtering and bulk spawn
+
+The baseline was NGIN.ECS `f7b0e20`. Both builds used the same updated
+`Benchmarks.cpp`, NGIN.Base `3f184f0`, GCC 15.2.0 and Release
+`-O3 -DNDEBUG` on an i7-13700KF under WSL2. The runs used logical CPUs 0–23
+in A B B A B A A B order, where A is the baseline. Each number is the median
+of four process medians, with one warmup and 15 samples per process.
+
+| Workload | Before (µs) | After (µs) |
+| --- | ---: | ---: |
+| Scheduled Any, 10,000 runs over 256 signatures | 18,157 | 370.5 |
+| Sparse Changed, 128 counts of 100,000 rows | 3,818 | 67 |
+| Parallel fragmented, 64 updates of 1,024 signatures | 9,802.5 | 7,613 |
+| Batch spawn, 100,000 entities | 2,972 | 1,997 |
+| Dense serial Each, 100,000 entities | 83 | 83.5 |
+| Migration including spawn, 100,000 entities | 2,308 | 2,516 |
+
+The scheduled Any workload isolates plan reuse. A system that spends most of
+its time in callbacks will see a smaller relative benefit. The sparse,
+fragmented, batch, dense and migration workloads had at least one noisy
+process. Migration took about 9% longer in this run. Retained components
+now carry their change summaries across moves.

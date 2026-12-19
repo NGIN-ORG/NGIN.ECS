@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <NGIN/ECS/World.hpp>
+#include <NGIN/ECS/Query.hpp>
 
 namespace
 {
@@ -118,4 +119,38 @@ TEST_CASE("Partial holes and swapped tail chunks remain addressable",
     CHECK(world.AliveCount() == 2 * rows);
     CHECK(world.Get<Transform>(ids[rows]).x == 1);
     CHECK(world.Get<Velocity>(ids[3 * rows - 1]).vx == 3);
+}
+
+TEST_CASE("Bulk spawning fills holes, reuses generations and initializes every column",
+          "[ECS][WorldSpawn][Batch]")
+{
+    using namespace NGIN::ECS;
+    World world;
+    const auto original = world.SpawnBatch(4000, PlayerTag {}, Velocity {}, Transform {});
+    const auto first = original[2];
+    const auto second = original[3000];
+    world.Despawn(first);
+    world.Despawn(second);
+    world.AdvanceChangeVersion();
+    const auto ids = world.SpawnBatch(5000, Velocity {7, 8, 9}, Transform {1, 2, 3}, PlayerTag {});
+    REQUIRE(ids.Size() == 5000);
+    CHECK(GetEntityIndex(ids[0]) == GetEntityIndex(second));
+    CHECK(GetEntityIndex(ids[1]) == GetEntityIndex(first));
+    CHECK_FALSE(world.IsAlive(first));
+    CHECK_FALSE(world.IsAlive(second));
+    for (const auto id : ids)
+    {
+        REQUIRE(world.Get<Velocity>(id).vy == 8);
+        REQUIRE(world.Get<Transform>(id).z == 3);
+        REQUIRE(world.Has<PlayerTag>(id));
+    }
+    CHECK(Query<Added<PlayerTag>> {world}.Count() == ids.Size());
+    CHECK(Query<Added<Transform>> {world}.Count() == ids.Size());
+    CHECK_FALSE(Query<Changed<Velocity>> {world}.Any());
+    CHECK(world.SpawnBatch(0, Transform {}).Size() == 0);
+    world.Clear();
+    const auto empty = world.SpawnBatch(10000);
+    REQUIRE(empty.Size() == 10000);
+    CHECK(world.IsAlive(empty[9999]));
+    CHECK_FALSE(world.IsAlive(ids[0]));
 }

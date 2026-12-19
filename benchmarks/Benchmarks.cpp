@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
@@ -28,6 +29,23 @@ namespace
     struct Tag
     {
     };
+
+    template<unsigned Bit>
+    struct Feature {};
+
+    template<unsigned... Bits>
+    void PopulateSignature(NGIN::ECS::World& world, unsigned mask,
+                           std::integer_sequence<unsigned, Bits...>)
+    {
+        const auto id = world.Spawn(Transform {});
+        auto add = [&]<unsigned Bit>() {
+            if (mask & (1U << Bit))
+            {
+                world.Add(id, Feature<Bit> {});
+            }
+        };
+        (add.template operator()<Bits>(), ...);
+    }
 
     struct ComputeValue
     {
@@ -208,6 +226,73 @@ int main()
                 .ChangeVersion = queryWorld.CurrentChangeVersion()});
         return BenchmarkObservation {queryWorld.Stats().EstimatedStorageBytes};
     });
+
+    {
+        World sparse;
+        const auto ids = sparse.SpawnBatch(entityCount, Transform {});
+        sparse.AdvanceChangeVersion();
+        sparse.MarkChanged<Transform>(ids[entityCount / 2]);
+        Query<Changed<Transform>> changed {sparse};
+        RunBenchmark("ngin.query.changed.sparse", entityCount, [&] {
+            for (int pass = 0; pass < 128; ++pass)
+            {
+                if (changed.Count() != 1)
+                {
+                    std::abort();
+                }
+            }
+            return BenchmarkObservation {sparse.Stats().EstimatedStorageBytes};
+        });
+    }
+
+    {
+        World fragmented;
+        constexpr int signatures = 256;
+        for (unsigned mask = 0; mask < signatures; ++mask)
+        {
+            PopulateSignature(fragmented, mask, std::make_integer_sequence<unsigned, 8> {});
+        }
+        Schedule bound;
+        (void)bound.System("Any", [](Query<Read<Transform>>& query) {
+            if (!query.Any())
+            {
+                std::abort();
+            }
+        });
+        const RunContext context {.ChangeVersion = fragmented.CurrentChangeVersion()};
+        RunBenchmark("ngin.schedule.query.any", signatures, [&] {
+            for (int pass = 0; pass < 10000; ++pass)
+            {
+                (void)bound.Run(fragmented, serialExecutor, context);
+            }
+            return BenchmarkObservation {fragmented.Stats().EstimatedStorageBytes};
+        });
+
+        constexpr int parallelSignatures = 1024;
+        for (unsigned mask = signatures; mask < parallelSignatures; ++mask)
+        {
+            PopulateSignature(fragmented, mask, std::make_integer_sequence<unsigned, 10> {});
+        }
+        Schedule parallel;
+        const auto system = parallel.Each("Move", [](Transform& value) { ++value.x; });
+        parallel.SetIterationPolicy(system, IterationPolicy::ParallelChunks, 1);
+        int expected = 0;
+        RunBenchmark("ngin.schedule.parallel_chunks.fragmented", parallelSignatures, [&] {
+            for (int pass = 0; pass < 64; ++pass)
+            {
+                (void)parallel.Run(fragmented, parallelExecutor, context);
+            }
+            expected += 64;
+            Query<Read<Transform>> verify {fragmented};
+            verify.ForEach([&](auto row) {
+                if (row.template Get<Transform>().x != static_cast<float>(expected))
+                {
+                    std::abort();
+                }
+            });
+            return BenchmarkObservation {fragmented.Stats().EstimatedStorageBytes};
+        });
+    }
 
     constexpr int scaleEntityCount = 262144;
     constexpr int scaleFrames = 64;

@@ -1,5 +1,6 @@
 #include <NGIN/ECS/World.hpp>
 #include <NGIN/ECS/Query.hpp>
+#include <NGIN/ECS/Schedule.hpp>
 
 #include <iostream>
 
@@ -16,10 +17,7 @@ int main()
 
     World world;
 
-    for (int i = 0; i < 5; ++i)
-    {
-        (void)world.Spawn(Tag{});
-    }
+    (void)world.SpawnBatch(5, Tag {});
 
     Query<Added<Tag>> addedThisFrame {world};
     std::cout << "Added<Tag> this frame: " << addedThisFrame.Count() << "\n";
@@ -36,5 +34,18 @@ int main()
     Query<Changed<Transform>> changedNextFrame {world};
     std::cout << "Changed<Transform> next frame: " << changedNextFrame.Count() << "\n";
 
-    return 0;
+    // A scheduled observer keeps its own baseline within a frame.
+    Schedule schedule;
+    SerialExecutor executor;
+    NGIN::UIntSize changes = 0;
+    (void)schedule.System("Observe", [&](Query<Changed<Transform>>& query) {
+        changes = query.Count();
+    });
+    const RunContext context {.ChangeVersion = world.CurrentChangeVersion()};
+    (void)schedule.Run(world, executor, context);
+    world.Set(entity, Transform {4.0f, 0.0f, 0.0f});
+    (void)schedule.Run(world, executor, context);
+    std::cout << "Changes since the observer last ran: " << changes << "\n";
+
+    return changes == 1 ? 0 : 1;
 }

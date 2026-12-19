@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -23,6 +25,20 @@ namespace NGIN::ECS
 
     namespace detail
     {
+        [[nodiscard]] inline constexpr bool TickIsAfter(NGIN::UInt64 tick,
+                                                         NGIN::UInt64 baseline) noexcept
+        {
+            const auto distance = tick - baseline;
+            return distance != 0 && distance < (NGIN::UInt64 {1} << 63);
+        }
+
+        struct TrackedFilter
+        {
+            TypeId Type;
+            bool   Changed;
+            bool operator==(const TrackedFilter&) const = default;
+        };
+
         struct ChunkMemoryResource
         {
             using AllocateFn = void* (*)(void*, NGIN::UIntSize, NGIN::UIntSize) noexcept;
@@ -143,52 +159,34 @@ namespace NGIN::ECS
             m_entities.Reserve(capacity);
             try
             {
-                for (NGIN::UIntSize columnIndex = 0; columnIndex < components.Size(); ++columnIndex)
+                // One allocation holds both contiguous tick arrays for all columns.
+                // Every live row is initialized by spawn or relocation.
+                if (components.Size())
                 {
-                    Column column {};
-                    column.Info = components[columnIndex];
-                    m_needsDestruction |= !column.Info.IsPOD && !column.Info.IsEmpty;
-                    try
+                    m_tickBytes = CheckedMultiply(CheckedMultiply(2 * sizeof(NGIN::UInt64), capacity),
+                                                  components.Size());
+                    m_ticks = static_cast<NGIN::UInt64*>(
+                        m_memory.Allocate(m_memory.Context, m_tickBytes, alignof(NGIN::UInt64)));
+                    if (!m_ticks)
                     {
-                        const auto tickBytes = CheckedMultiply(sizeof(NGIN::UInt64), capacity);
-                        if (!column.Info.IsEmpty)
-                        {
-                            const auto componentBytes = CheckedMultiply(column.Info.Size, capacity);
-                            column.Data = m_memory.Allocate(
-                                m_memory.Context,
-                                componentBytes,
-                                column.Info.Align);
-                            if (!column.Data)
-                            {
-                                throw std::bad_alloc();
-                            }
-                        }
-
-                        column.AddedTicks = static_cast<NGIN::UInt64*>(
-                            m_memory.Allocate(
-                                m_memory.Context,
-                                tickBytes,
-                                alignof(NGIN::UInt64))
-                        );
-                        column.ChangedTicks = static_cast<NGIN::UInt64*>(
-                            m_memory.Allocate(
-                                m_memory.Context,
-                                tickBytes,
-                                alignof(NGIN::UInt64))
-                        );
-                        if (!column.AddedTicks || !column.ChangedTicks)
+                        throw std::bad_alloc();
+                    }
+                }
+                for (NGIN::UIntSize index = 0; index < components.Size(); ++index)
+                {
+                    auto& column = m_columns.EmplaceBack();
+                    column.Info = components[index];
+                    m_needsDestruction |= !column.Info.IsPOD && !column.Info.IsEmpty;
+                    column.AddedTicks = m_ticks + 2 * index * capacity;
+                    column.ChangedTicks = column.AddedTicks + capacity;
+                    if (!column.Info.IsEmpty)
+                    {
+                        const auto componentBytes = CheckedMultiply(column.Info.Size, capacity);
+                        column.Data = m_memory.Allocate(m_memory.Context, componentBytes, column.Info.Align);
+                        if (!column.Data)
                         {
                             throw std::bad_alloc();
                         }
-
-                        std::memset(column.AddedTicks, 0, tickBytes);
-                        std::memset(column.ChangedTicks, 0, tickBytes);
-                        m_columns.EmplaceBack(column);
-                    }
-                    catch (...)
-                    {
-                        ReleaseColumn(column);
-                        throw;
                     }
                 }
             }
@@ -221,7 +219,9 @@ namespace NGIN::ECS
             NGIN::UIntSize bytes = sizeof(EntityId) * m_capacity;
             for (NGIN::UIntSize index = 0; index < m_columns.Size(); ++index)
             {
-                bytes += 2 * sizeof(NGIN::UInt64) * m_capacity;
+                const auto& column = m_columns[index];
+                bytes += (2U + bool(column.Added.Sequence) + bool(column.Changed.Sequence)) *
+                         sizeof(NGIN::UInt64) * m_capacity;
                 if (!m_columns[index].Info.IsEmpty)
                 {
                     bytes += m_columns[index].Info.Size * m_capacity;
@@ -304,24 +304,105 @@ namespace NGIN::ECS
             return m_columns[columnIndex].ChangedTicks;
         }
 
-        void SetAddedTick(NGIN::UIntSize columnIndex, NGIN::UIntSize row, NGIN::UInt64 tick) noexcept
+    private:
+        friend class Archetype;
+
+        // Allocate a finer clock only for scheduled filters, before dispatch.
+        void TrackFilter(detail::TrackedFilter filter)
         {
-            m_columns[columnIndex].AddedTicks[row] = tick;
+            const auto index = FindColumnIndex(filter.Type);
+            if (index == kInvalidIndex)
+            {
+                return;
+            }
+            auto& column = m_columns[index];
+            auto& versions = filter.Changed ? column.Changed : column.Added;
+            if (!versions.Sequence)
+            {
+                versions.Sequence = std::make_unique_for_overwrite<NGIN::UInt64[]>(m_capacity);
+            }
+            // Registration can be retried after another chunk failed to allocate.
+            // Rebuild from the current rows, including any intervening migrations.
+            versions.LatestSequence = 0;
+            for (NGIN::UIntSize row = 0; row < m_count; ++row)
+            {
+                versions.Sequence[row] = !filter.Changed || column.ChangedTicks[row] != 0 ? 1 : 0;
+                versions.LatestSequence |= versions.Sequence[row];
+            }
         }
 
-        void SetChangedTick(NGIN::UIntSize columnIndex, NGIN::UIntSize row, NGIN::UInt64 tick) noexcept
+    public:
+        template<bool Changed>
+        [[nodiscard]] bool MayMatch(NGIN::UIntSize index, NGIN::UInt64 baseline,
+                                    bool scheduled) const noexcept
         {
-            m_columns[columnIndex].ChangedTicks[row] = tick;
+            const auto& versions = Changed ? m_columns[index].Changed : m_columns[index].Added;
+            return detail::TickIsAfter(scheduled ? versions.LatestSequence : versions.Latest, baseline);
         }
 
-        void SetChangedTickRange(
-            NGIN::UIntSize columnIndex,
-            NGIN::UIntSize firstRow,
-            NGIN::UIntSize count,
-            NGIN::UInt64 tick) noexcept
+        template<bool Changed>
+        [[nodiscard]] NGIN::UInt64 FilterTick(NGIN::UIntSize index, NGIN::UIntSize row,
+                                              bool scheduled) const noexcept
         {
-            auto* ticks = m_columns[columnIndex].ChangedTicks + firstRow;
-            std::fill_n(ticks, count, tick);
+            const auto& column = m_columns[index];
+            if (scheduled)
+            {
+                return (Changed ? column.Changed : column.Added).Sequence[row];
+            }
+            return Changed ? column.ChangedTicks[row] : column.AddedTicks[row];
+        }
+
+        void InitializeRowTicks(NGIN::UIntSize index, NGIN::UIntSize row,
+                                NGIN::UInt64 tick, NGIN::UInt64 sequence) noexcept
+        {
+            auto& column = m_columns[index];
+            column.AddedTicks[row] = tick;
+            column.ChangedTicks[row] = 0;
+            column.Added.Latest = tick;
+            if (column.Added.Sequence) [[unlikely]]
+            {
+                column.Added.Sequence[row] = sequence;
+                column.Added.LatestSequence = sequence;
+            }
+            if (column.Changed.Sequence) [[unlikely]]
+            {
+                column.Changed.Sequence[row] = 0;
+            }
+        }
+
+        void InitializeTicks(NGIN::UIntSize index, NGIN::UIntSize row, NGIN::UIntSize count,
+                             NGIN::UInt64 tick, NGIN::UInt64 sequence) noexcept
+        {
+            auto& column = m_columns[index];
+            std::fill_n(column.AddedTicks + row, count, tick);
+            std::fill_n(column.ChangedTicks + row, count, 0);
+            column.Added.Record(row, count, tick, sequence);
+            if (column.Changed.Sequence)
+            {
+                std::fill_n(column.Changed.Sequence.get() + row, count, 0);
+            }
+        }
+
+        void SetChangedTick(NGIN::UIntSize columnIndex, NGIN::UIntSize row,
+                            NGIN::UInt64 tick, NGIN::UInt64 sequence) noexcept
+        {
+            auto& column = m_columns[columnIndex];
+            column.ChangedTicks[row] = tick;
+            column.Changed.Latest = tick;
+            if (column.Changed.Sequence) [[unlikely]]
+            {
+                column.Changed.Sequence[row] = sequence;
+                column.Changed.LatestSequence = sequence;
+            }
+        }
+
+        void SetChangedTickRange(NGIN::UIntSize columnIndex, NGIN::UIntSize firstRow,
+                                 NGIN::UIntSize count, NGIN::UInt64 tick,
+                                 NGIN::UInt64 sequence) noexcept
+        {
+            auto& column = m_columns[columnIndex];
+            std::fill_n(column.ChangedTicks + firstRow, count, tick);
+            column.Changed.Record(firstRow, count, tick, sequence);
         }
 
         [[nodiscard]] NGIN::UIntSize BeginRow(EntityId entityId)
@@ -334,6 +415,15 @@ namespace NGIN::ECS
             m_entities.EmplaceBack(entityId);
             ++m_count;
             return row;
+        }
+
+        void AppendEntities(std::span<const EntityId> entities) noexcept
+        {
+            for (const auto entity : entities)
+            {
+                m_entities.EmplaceBack(entity);
+            }
+            m_count += entities.size();
         }
 
         void DiscardLastRow() noexcept
@@ -386,6 +476,8 @@ namespace NGIN::ECS
                 }
                 output.AddedTicks[destinationRow] = source.AddedTicks[row];
                 output.ChangedTicks[destinationRow] = source.ChangedTicks[row];
+                output.Added.Import(source.Added, row, destinationRow, source.AddedTicks[row]);
+                output.Changed.Import(source.Changed, row, destinationRow, source.ChangedTicks[row]);
             }
         }
 
@@ -414,6 +506,8 @@ namespace NGIN::ECS
                     MoveElement(columnIndex, lastRow, row);
                     m_columns[columnIndex].AddedTicks[row]   = m_columns[columnIndex].AddedTicks[lastRow];
                     m_columns[columnIndex].ChangedTicks[row] = m_columns[columnIndex].ChangedTicks[lastRow];
+                    m_columns[columnIndex].Added.SwapRemove(lastRow, row);
+                    m_columns[columnIndex].Changed.SwapRemove(lastRow, row);
                 }
                 m_entities[row] = moved;
             }
@@ -435,12 +529,60 @@ namespace NGIN::ECS
         }
 
     private:
+        struct Versions
+        {
+            NGIN::UInt64 Latest {0};
+            NGIN::UInt64 LatestSequence {0};
+            std::unique_ptr<NGIN::UInt64[]> Sequence;
+
+            void Record(NGIN::UIntSize row, NGIN::UIntSize count, NGIN::UInt64 tick,
+                        NGIN::UInt64 sequence) noexcept
+            {
+                Latest = tick;
+                if (Sequence) [[unlikely]]
+                {
+                    std::fill_n(Sequence.get() + row, count, sequence);
+                    LatestSequence = sequence;
+                }
+            }
+
+            // Migration can bring older values into a newer chunk. Removal
+            // may leave an overestimate, which only costs an extra row scan.
+            void Import(const Versions& source, NGIN::UIntSize from, NGIN::UIntSize to,
+                        NGIN::UInt64 tick) noexcept
+            {
+                if (detail::TickIsAfter(tick, Latest))
+                {
+                    Latest = tick;
+                }
+                if (Sequence) [[unlikely]]
+                {
+                    const auto sequence = source.Sequence ? source.Sequence[from] : 0;
+                    Sequence[to] = sequence;
+                    if (detail::TickIsAfter(sequence, LatestSequence))
+                    {
+                        LatestSequence = sequence;
+                    }
+                }
+            }
+
+            void SwapRemove(NGIN::UIntSize from, NGIN::UIntSize to) noexcept
+            {
+                if (Sequence) [[unlikely]]
+                {
+                    Sequence[to] = Sequence[from];
+                }
+            }
+        };
+
         struct Column
         {
             ComponentInfo  Info {};
             void*          Data {nullptr};
             NGIN::UInt64*  AddedTicks {nullptr};
             NGIN::UInt64*  ChangedTicks {nullptr};
+            Versions       Added;
+            Versions       Changed;
         };
 
         void DestroyElement(NGIN::UIntSize columnIndex, NGIN::UIntSize row) noexcept
@@ -479,48 +621,28 @@ namespace NGIN::ECS
             return left * right;
         }
 
-        void ReleaseColumn(Column& column) noexcept
-        {
-            if (column.Data)
-            {
-                m_memory.Deallocate(m_memory.Context,
-                                    column.Data,
-                                    column.Info.Size * m_capacity,
-                                    column.Info.Align);
-                column.Data = nullptr;
-            }
-            if (column.AddedTicks)
-            {
-                m_memory.Deallocate(m_memory.Context,
-                                    column.AddedTicks,
-                                    sizeof(NGIN::UInt64) * m_capacity,
-                                    alignof(NGIN::UInt64));
-                column.AddedTicks = nullptr;
-            }
-            if (column.ChangedTicks)
-            {
-                m_memory.Deallocate(m_memory.Context,
-                                    column.ChangedTicks,
-                                    sizeof(NGIN::UInt64) * m_capacity,
-                                    alignof(NGIN::UInt64));
-                column.ChangedTicks = nullptr;
-            }
-        }
-
         void ReleaseColumns() noexcept
         {
-            for (NGIN::UIntSize columnIndex = 0; columnIndex < m_columns.Size(); ++columnIndex)
+            for (auto& column : m_columns)
             {
-                ReleaseColumn(m_columns[columnIndex]);
+                if (column.Data)
+                {
+                    m_memory.Deallocate(m_memory.Context, column.Data,
+                                        column.Info.Size * m_capacity, column.Info.Align);
+                }
             }
-            m_columns.Clear();
+            if (m_ticks)
+            {
+                m_memory.Deallocate(m_memory.Context, m_ticks, m_tickBytes, alignof(NGIN::UInt64));
+            }
         }
 
     private:
-        friend class Archetype;
         Archetype*                             m_owner {nullptr};
         NGIN::UIntSize                         m_index {kInvalidIndex};
         detail::ChunkMemoryResource            m_memory {};
+        NGIN::UInt64*                          m_ticks {nullptr};
+        NGIN::UIntSize                         m_tickBytes {0};
         NGIN::Containers::Vector<Column>       m_columns;
         NGIN::Containers::Vector<EntityId>     m_entities;
         NGIN::UIntSize                         m_count {0};
@@ -695,11 +817,31 @@ namespace NGIN::ECS
     private:
         friend class World;
 
+        void TrackFilter(detail::TrackedFilter filter)
+        {
+            if (!HasComponent(filter.Type))
+            {
+                return;
+            }
+            for (auto& chunk : m_chunks)
+            {
+                chunk->TrackFilter(filter);
+            }
+            if (std::find(m_filters.begin(), m_filters.end(), filter) == m_filters.end())
+            {
+                m_filters.EmplaceBack(filter);
+            }
+        }
+
         void AppendChunk(NGIN::UIntSize capacity)
         {
             auto chunk = NGIN::Memory::MakeScoped<Chunk>(m_components, capacity);
             chunk->m_owner = this;
             chunk->m_index = m_chunks.Size();
+            for (const auto& filter : m_filters)
+            {
+                chunk->TrackFilter(filter);
+            }
             m_chunks.EmplaceBack(std::move(chunk));
         }
 
@@ -722,6 +864,7 @@ namespace NGIN::ECS
         const detail::SpawnLayout*                              m_validatedLayout {nullptr};
         TypeId                                                  m_lastTransitionType {0};
         const detail::TransitionPlan*                           m_lastTransition {nullptr};
+        NGIN::Containers::Vector<detail::TrackedFilter>          m_filters;
         ArchetypeSignature                                      m_signature;
         NGIN::Containers::Vector<ComponentInfo>                 m_components;
         NGIN::Containers::Vector<NGIN::Memory::Scoped<Chunk>>   m_chunks;

@@ -286,14 +286,15 @@ namespace NGIN::ECS
             World&,
             Commands&,
             const RunContext&,
-            NGIN::UInt64)>                               Run;
+            detail::ChangeBaseline)>                     Run;
         std::move_only_function<void(
             World&,
             const RunContext&,
-            NGIN::UInt64,
+            detail::ChangeBaseline,
             detail::WorkerPool&,
             NGIN::UIntSize)>                             ParallelRun;
-        NGIN::UInt64                                     LastSuccessfulChangeVersion {0};
+        detail::ChangeBaseline                           LastSuccessful;
+        NGIN::Containers::Vector<detail::TrackedFilter>   Filters;
         std::shared_ptr<detail::SystemState>              State;
         std::shared_ptr<detail::RuntimeQueryStats>        QueryStats;
         std::move_only_function<bool(const RunContext&)>  Condition;
@@ -352,6 +353,20 @@ namespace NGIN::ECS
                           "or ExclusiveWorld.");
         };
 
+        inline void DescribeQuery(SystemDescriptor& descriptor, const QueryTermMetadata& metadata)
+        {
+            AppendUnique(descriptor.Reads, metadata.Reads);
+            AppendUnique(descriptor.Writes, metadata.Writes);
+            for (const auto type : metadata.Added)
+            {
+                descriptor.Filters.EmplaceBack(TrackedFilter {type, false});
+            }
+            for (const auto type : metadata.Changed)
+            {
+                descriptor.Filters.EmplaceBack(TrackedFilter {type, true});
+            }
+        }
+
         template<typename... Terms>
         struct SystemParamBinder<Query<Terms...>>
         {
@@ -359,19 +374,19 @@ namespace NGIN::ECS
 
             static void Describe(SystemDescriptor& descriptor)
             {
-                const auto metadata = BuildQueryMetadata<Terms...>();
-                AppendUnique(descriptor.Reads, metadata.Reads);
-                AppendUnique(descriptor.Writes, metadata.Writes);
+                DescribeQuery(descriptor, StaticQueryMetadata<Terms...>());
             }
 
-            static StorageType Create(
+            std::shared_ptr<QueryPlan<Terms...>> Plan = std::make_shared<QueryPlan<Terms...>>();
+
+            StorageType Create(
                 World& world,
                 Commands&,
                 const RunContext&,
                 SystemState&,
-                NGIN::UInt64 sinceChangeVersion)
+                ChangeBaseline baseline)
             {
-                return StorageType {world, sinceChangeVersion};
+                return StorageType {world, baseline, Plan};
             }
         };
 
@@ -400,7 +415,7 @@ namespace NGIN::ECS
                 Commands& commands,
                 const RunContext&,
                 SystemState&,
-                NGIN::UInt64)
+                ChangeBaseline)
             {
                 return std::ref(commands);
             }
@@ -421,7 +436,7 @@ namespace NGIN::ECS
                 Commands&,
                 const RunContext&,
                 SystemState&,
-                NGIN::UInt64)
+                ChangeBaseline)
             {
                 return ExclusiveWorld {world};
             }
@@ -451,7 +466,7 @@ namespace NGIN::ECS
                 Commands&,
                 const RunContext& context,
                 SystemState&,
-                NGIN::UInt64)
+                ChangeBaseline)
             {
                 return std::cref(context);
             }
@@ -471,7 +486,7 @@ namespace NGIN::ECS
                 Commands&,
                 const RunContext& context,
                 SystemState&,
-                NGIN::UInt64)
+                ChangeBaseline)
             {
                 return std::cref(context.Frame);
             }
@@ -491,7 +506,7 @@ namespace NGIN::ECS
                 Commands&,
                 const RunContext& context,
                 SystemState&,
-                NGIN::UInt64)
+                ChangeBaseline)
             {
                 if (!context.IsFixedStep)
                 {
@@ -525,7 +540,7 @@ namespace NGIN::ECS
                 Commands&,
                 const RunContext& context,
                 SystemState&,
-                NGIN::UInt64)
+                ChangeBaseline)
             {
                 if (!context.Resources)
                 {
@@ -550,7 +565,7 @@ namespace NGIN::ECS
                 Commands&,
                 const RunContext&,
                 SystemState& state,
-                NGIN::UInt64)
+                ChangeBaseline)
             {
                 return StorageType {state.Locals.template GetOrCreate<T>()};
             }
@@ -571,14 +586,14 @@ namespace NGIN::ECS
                 Commands&,
                 const RunContext& context,
                 SystemState&,
-                NGIN::UInt64 sinceChangeVersion)
+                ChangeBaseline baseline)
             {
                 if (!context.Events)
                 {
                     throw std::logic_error(
                         "Event parameters require a Simulation event store.");
                 }
-                if (sinceChangeVersion == context.ChangeVersion)
+                if (baseline.Version == context.ChangeVersion)
                 {
                     return StorageType {};
                 }
@@ -602,7 +617,7 @@ namespace NGIN::ECS
                 Commands&,
                 const RunContext& context,
                 SystemState&,
-                NGIN::UInt64)
+                ChangeBaseline)
             {
                 if (!context.Events)
                 {
@@ -630,7 +645,7 @@ namespace NGIN::ECS
                 Commands&,
                 const RunContext& context,
                 SystemState&,
-                NGIN::UInt64)
+                ChangeBaseline)
             {
                 if (!context.Events)
                 {
@@ -657,41 +672,47 @@ namespace NGIN::ECS
         }
 
         template<typename Traits, std::size_t... Indices>
-        auto MakeBoundArgs(World& world,
+        auto MakeBinders(std::index_sequence<Indices...>)
+        {
+            return std::tuple<SystemParamBinder<typename Traits::template ArgNType<Indices>>...> {};
+        }
+
+        template<typename Traits, std::size_t... Indices>
+        auto MakeBoundArgs(auto& binders, World& world,
                            Commands& commands,
                            const RunContext& context,
                            SystemState& state,
-                           NGIN::UInt64 sinceChangeVersion,
+                           ChangeBaseline baseline,
                            std::index_sequence<Indices...>)
         {
             return std::tuple<
                 typename SystemParamBinder<
                     typename Traits::template ArgNType<Indices>>::StorageType...> {
-                SystemParamBinder<
-                    typename Traits::template ArgNType<Indices>>::Create(
+                std::get<Indices>(binders).Create(
                         world,
                         commands,
                         context,
                         state,
-                        sinceChangeVersion)...
+                        baseline)...
             };
         }
 
         template<typename Callable, typename Traits, std::size_t... Indices>
-        void InvokeSystem(Callable& callable,
+        void InvokeSystem(Callable& callable, auto& binders,
                           World& world,
                           Commands& commands,
                           const RunContext& context,
                           SystemState& state,
-                          NGIN::UInt64 sinceChangeVersion,
+                          ChangeBaseline baseline,
                           std::index_sequence<Indices...>)
         {
             auto args = MakeBoundArgs<Traits>(
+                binders,
                 world,
                 commands,
                 context,
                 state,
-                sinceChangeVersion,
+                baseline,
                 std::index_sequence<Indices...> {});
             std::apply([&](auto&&... boundArgs) {
                 callable(std::forward<decltype(boundArgs)>(boundArgs)...);
@@ -715,18 +736,19 @@ namespace NGIN::ECS
             descriptor.State = std::make_shared<SystemState>();
 
             descriptor.Run =
-                [fn = std::forward<Callable>(callable), state = descriptor.State](
+                [fn = std::forward<Callable>(callable), state = descriptor.State,
+                 binders = MakeBinders<Traits>(std::make_index_sequence<Traits::NUM_ARGS> {})](
                     World& world,
                     Commands& commands,
                     const RunContext& context,
-                    NGIN::UInt64 sinceChangeVersion) mutable {
+                    ChangeBaseline baseline) mutable {
                     InvokeSystem<Fn, Traits>(
-                        fn,
+                        fn, binders,
                         world,
                         commands,
                         context,
                         *state,
-                        sinceChangeVersion,
+                        baseline,
                         std::make_index_sequence<Traits::NUM_ARGS> {});
                 };
             return descriptor;
@@ -991,9 +1013,7 @@ namespace NGIN::ECS
 
             SystemDescriptor descriptor {};
             descriptor.Name = std::string(name);
-            const auto& metadata = StaticQueryMetadata<Terms...>();
-            AppendUnique(descriptor.Reads, metadata.Reads);
-            AppendUnique(descriptor.Writes, metadata.Writes);
+            DescribeQuery(descriptor, StaticQueryMetadata<Terms...>());
             DescribeEachArgs<Traits>(
                     descriptor,
                     std::make_index_sequence<Traits::NUM_ARGS> {});
@@ -1006,8 +1026,8 @@ namespace NGIN::ECS
                     World& world,
                     Commands&,
                     const RunContext& context,
-                    NGIN::UInt64 sinceChangeVersion) {
-                    Query<Terms...> query {world, sinceChangeVersion, plan};
+                    ChangeBaseline baseline) {
+                    Query<Terms...> query {world, baseline, plan};
                     auto            boundArgs = MakeEachPreboundArgs<Traits>(
                             context,
                             std::make_index_sequence<Traits::NUM_ARGS> {});
@@ -1034,10 +1054,10 @@ namespace NGIN::ECS
                 [fn, plan, runtimeStats](
                     World& world,
                     const RunContext& context,
-                    NGIN::UInt64 sinceChangeVersion,
+                    ChangeBaseline baseline,
                     WorkerPool& workers,
                     NGIN::UIntSize minimumRows) {
-                    Query<Terms...> query {world, sinceChangeVersion, plan};
+                    Query<Terms...> query {world, baseline, plan};
                     auto            boundArgs = MakeEachPreboundArgs<Traits>(
                             context,
                             std::make_index_sequence<Traits::NUM_ARGS> {});
@@ -1503,20 +1523,60 @@ namespace NGIN::ECS
             SystemId id) const
         {
             ValidateSystemId(id);
-            return m_systems[id.Index()].LastSuccessfulChangeVersion;
+            return m_systems[id.Index()].LastSuccessful.Version;
         }
 
     private:
+        void BindWorld(World& world)
+        {
+            if (m_worldIdentity != world.m_identity)
+            {
+                m_worldIdentity = world.m_identity;
+                m_boundSystems = 0;
+                for (auto& system : m_systems)
+                {
+                    system.LastSuccessful = {};
+                }
+            }
+            for (; m_boundSystems < m_systems.Size(); ++m_boundSystems)
+            {
+                for (const auto& filter : m_systems[m_boundSystems].Filters)
+                {
+                    world.TrackFilter(filter);
+                }
+            }
+        }
+
+        // All systems in a stage have disjoint writes. Give subsequent stages,
+        // command playback and direct writes a later stamp, even on failure.
+        struct StageClock
+        {
+            World& Target;
+            detail::ChangeBaseline Baseline {Target.CurrentChangeVersion(), Target.m_writeSequence};
+
+            void Finish() noexcept
+            {
+                if (Target.m_writeSequence == Baseline.Sequence)
+                {
+                    ++Target.m_writeSequence;
+                }
+            }
+
+            ~StageClock() { Finish(); }
+        };
+
         RunResult RunSerial(
             World& world,
             const RunContext& context,
             ExecutionMode mode)
         {
+            BindWorld(world);
             RunResult result {};
             result.ChangeVersion = context.ChangeVersion;
             Commands commands;
             for (const auto& stage : m_stages)
             {
+                StageClock clock {world};
                 for (const auto systemIndex : stage)
                 {
                     auto& system = m_systems[systemIndex];
@@ -1539,7 +1599,7 @@ namespace NGIN::ECS
                             world,
                             commands,
                             context,
-                            system.LastSuccessfulChangeVersion);
+                            system.LastSuccessful);
                     }
                     catch (...)
                     {
@@ -1561,11 +1621,12 @@ namespace NGIN::ECS
                     system.LastCommandCount = commands.Size() - commandCountBefore;
                     if (!system.Structural)
                     {
-                        system.LastSuccessfulChangeVersion = context.ChangeVersion;
+                        system.LastSuccessful = clock.Baseline;
                         ++result.SystemsCompleted;
                     }
                 }
 
+                clock.Finish();
                 result.CommandsApplied += commands.Size();
                 commands.Flush(world);
                 for (const auto systemIndex : stage)
@@ -1573,8 +1634,7 @@ namespace NGIN::ECS
                     if (m_systems[systemIndex].Structural &&
                         m_systems[systemIndex].LastCondition == ConditionResult::Passed)
                     {
-                        m_systems[systemIndex].LastSuccessfulChangeVersion =
-                            context.ChangeVersion;
+                        m_systems[systemIndex].LastSuccessful = clock.Baseline;
                         ++result.SystemsCompleted;
                     }
                 }
@@ -1589,11 +1649,13 @@ namespace NGIN::ECS
             ExecutionMode mode,
             detail::WorkerPool& workers)
         {
+            BindWorld(world);
             RunResult result {};
             result.ChangeVersion = context.ChangeVersion;
 
             for (const auto& stage : m_stages)
             {
+                StageClock clock {world};
                 if (stage.size() == 1)
                 {
                     auto& system = m_systems[stage.front()];
@@ -1620,7 +1682,7 @@ namespace NGIN::ECS
                             system.ParallelRun(
                                 world,
                                 context,
-                                system.LastSuccessfulChangeVersion,
+                                system.LastSuccessful,
                                 workers,
                                 system.ParallelMinimumRows);
                         }
@@ -1650,8 +1712,7 @@ namespace NGIN::ECS
                                       .count())
                             : 0;
                         system.LastCommandCount = 0;
-                        system.LastSuccessfulChangeVersion =
-                            context.ChangeVersion;
+                        system.LastSuccessful = clock.Baseline;
                         ++result.SystemsCompleted;
                         continue;
                     }
@@ -1696,7 +1757,7 @@ namespace NGIN::ECS
                             system.ParallelRun(
                                 world,
                                 context,
-                                system.LastSuccessfulChangeVersion,
+                                system.LastSuccessful,
                                 workers,
                                 system.ParallelMinimumRows);
                         }
@@ -1706,7 +1767,7 @@ namespace NGIN::ECS
                                 world,
                                 commands,
                                 context,
-                                system.LastSuccessfulChangeVersion);
+                                system.LastSuccessful);
                         }
                     }
                     catch (...)
@@ -1782,8 +1843,7 @@ namespace NGIN::ECS
                     }
                     else if (ran[index] && !m_systems[stage[index]].Structural)
                     {
-                        m_systems[stage[index]].LastSuccessfulChangeVersion =
-                            context.ChangeVersion;
+                        m_systems[stage[index]].LastSuccessful = clock.Baseline;
                         ++result.SystemsCompleted;
                     }
                 }
@@ -1794,6 +1854,7 @@ namespace NGIN::ECS
                     throw ExecutionError(std::move(failureMessage), result);
                 }
 
+                clock.Finish();
                 for (std::size_t index = 0; index < commandBuffers.size(); ++index)
                 {
                     const auto commandCount = commandBuffers[index]->Size();
@@ -1813,8 +1874,7 @@ namespace NGIN::ECS
                     result.CommandsApplied += commandCount;
                     if (ran[index] && m_systems[stage[index]].Structural)
                     {
-                        m_systems[stage[index]].LastSuccessfulChangeVersion =
-                            context.ChangeVersion;
+                        m_systems[stage[index]].LastSuccessful = clock.Baseline;
                         ++result.SystemsCompleted;
                     }
                 }
@@ -2278,6 +2338,8 @@ namespace NGIN::ECS
                    system.ImmediateEventBarrier;
         }
 
+        NGIN::UInt64                                         m_worldIdentity {0};
+        NGIN::UIntSize                                       m_boundSystems {0};
         NGIN::Containers::Vector<SystemDescriptor>          m_systems;
         struct SystemGroup
         {

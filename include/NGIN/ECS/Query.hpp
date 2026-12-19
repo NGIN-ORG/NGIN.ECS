@@ -322,6 +322,8 @@ namespace NGIN::ECS
             {
                 metadata.Required.EmplaceBack(GetTypeId<T>());
                 metadata.Changed.EmplaceBack(GetTypeId<T>());
+                // Reading the change tick conflicts with mutable acquisition.
+                metadata.Reads.EmplaceBack(GetTypeId<T>());
             }
         };
 
@@ -368,12 +370,11 @@ namespace NGIN::ECS
             return &instance;
         }
 
-        [[nodiscard]] inline constexpr bool TickIsAfter(NGIN::UInt64 tick,
-                                                         NGIN::UInt64 baseline) noexcept
+        struct ChangeBaseline
         {
-            const auto distance = tick - baseline;
-            return distance != 0 && distance < (NGIN::UInt64 {1} << 63);
-        }
+            NGIN::UInt64 Version {0};
+            NGIN::UInt64 Sequence {0};
+        };
 
         template<NGIN::UIntSize TermCount>
         struct QueryPlanMatch
@@ -385,7 +386,15 @@ namespace NGIN::ECS
         template<typename... Terms>
         struct QueryPlan
         {
-            World* WorldIdentity {nullptr};
+            struct Task
+            {
+                const QueryPlanMatch<sizeof...(Terms)>* Match;
+                Chunk* ChunkPtr;
+                NGIN::UIntSize Rows;
+            };
+
+            NGIN::UInt64 WorldIdentity {0};
+            NGIN::Containers::Vector<Task> Tasks;
             NGIN::UInt64 SchemaGeneration {0};
             NGIN::Containers::Vector<QueryPlanMatch<sizeof...(Terms)>> Matches;
         };
@@ -509,7 +518,7 @@ namespace NGIN::ECS
                 columnIndex,
                 0,
                 m_chunk->Count(),
-                m_markTick);
+                m_markTick, m_sequence);
             return {
                 static_cast<Component*>(m_chunk->ComponentPtr(columnIndex, 0)),
                 m_chunk->Count()};
@@ -534,7 +543,7 @@ namespace NGIN::ECS
             const auto physicalRow = PhysicalRow(logicalIndex);
             if constexpr (detail::HasWriteV<Component, Terms...>)
             {
-                m_chunk->SetChangedTick(columnIndex, physicalRow, m_markTick);
+                m_chunk->SetChangedTick(columnIndex, physicalRow, m_markTick, m_sequence);
                 return *m_chunk->ComponentAt<Component>(columnIndex, physicalRow);
             }
             else
@@ -582,19 +591,20 @@ namespace NGIN::ECS
                 detail::AccessTermIndex<Component, 0, Terms...>::Value;
             static_assert(termIndex < sizeof...(Terms));
             const auto columnIndex = m_termColumns[termIndex];
-            m_chunk->SetChangedTick(columnIndex, PhysicalRow(logicalIndex), m_markTick);
+            m_chunk->SetChangedTick(columnIndex, PhysicalRow(logicalIndex), m_markTick, m_sequence);
         }
 
     private:
         ChunkView(Archetype* archetype,
                   Chunk* chunk,
                   const NGIN::Containers::Vector<NGIN::UIntSize>* rows,
-                  NGIN::UInt64 markTick,
+                  NGIN::UInt64 markTick, NGIN::UInt64 sequence,
                   const std::array<NGIN::UIntSize, sizeof...(Terms)>& termColumns) noexcept
             : m_archetype(archetype),
               m_chunk(chunk),
               m_rows(rows),
               m_markTick(markTick),
+              m_sequence(sequence),
               m_termColumns(termColumns)
         {
         }
@@ -617,6 +627,7 @@ namespace NGIN::ECS
         Chunk*                                          m_chunk {nullptr};
         const NGIN::Containers::Vector<NGIN::UIntSize>* m_rows {nullptr};
         NGIN::UInt64                                    m_markTick {0};
+        NGIN::UInt64                                    m_sequence {0};
         std::array<NGIN::UIntSize, sizeof...(Terms)>     m_termColumns {};
 
         template<typename...>
@@ -659,6 +670,14 @@ namespace NGIN::ECS
             {
                 throw std::invalid_argument("Query plan storage cannot be null.");
             }
+        }
+
+        Query(World& world, detail::ChangeBaseline baseline,
+              std::shared_ptr<detail::QueryPlan<Terms...>> plan)
+            : Query(world, baseline.Version, std::move(plan))
+        {
+            m_scheduled = true;
+            m_sinceSequence = baseline.Sequence;
         }
 
         Query(const Query&) = delete;
@@ -727,90 +746,61 @@ namespace NGIN::ECS
                 .MatchedArchetypes = m_plan->Matches.Size(),
             };
 
-            NGIN::UIntSize chunkCount = 0;
+            auto& tasks = m_plan->Tasks;
+            tasks.Clear();
             NGIN::UIntSize rowCount = 0;
             for (const auto& match : m_plan->Matches)
             {
-                chunkCount += match.ArchetypePtr->ChunkCount();
-                for (NGIN::UIntSize chunkIndex = 0;
-                     chunkIndex < match.ArchetypePtr->ChunkCount();
-                     ++chunkIndex)
+                const auto& archetype = *match.ArchetypePtr;
+                for (NGIN::UIntSize index = 0; index < archetype.ChunkCount(); ++index)
                 {
-                    rowCount += match.ArchetypePtr->GetChunk(chunkIndex)->Count();
+                    auto* chunk = archetype.GetChunk(index);
+                    if (chunk->Count() && MayMatch(*chunk, match.TermColumns))
+                    {
+                        tasks.EmplaceBack(&match, chunk, chunk->Count());
+                        rowCount += chunk->Count();
+                    }
                 }
             }
-            if (workers.WorkerCount() == 0 ||
-                chunkCount < 2 ||
-                rowCount < minimumRows)
+            if (workers.WorkerCount() == 0 || tasks.Size() < 2 || rowCount < minimumRows)
             {
                 ForEachChunkWithoutScope(std::forward<F>(function));
                 return;
             }
 
-            std::atomic<NGIN::UIntSize> visitedChunks {0};
-            std::atomic<NGIN::UIntSize> visitedRows {0};
-            workers.Execute(chunkCount, [&](NGIN::UIntSize taskIndex) {
-                const detail::QueryPlanMatch<sizeof...(Terms)>* selected = nullptr;
-                NGIN::UIntSize chunkIndex = taskIndex;
-                for (const auto& match : m_plan->Matches)
-                {
-                    const auto count = match.ArchetypePtr->ChunkCount();
-                    if (chunkIndex < count)
-                    {
-                        selected = &match;
-                        break;
-                    }
-                    chunkIndex -= count;
-                }
-                if (!selected)
-                {
-                    return;
-                }
-
-                auto* archetype = selected->ArchetypePtr;
-                auto* chunk = archetype->GetChunk(chunkIndex);
-                if (!chunk || chunk->Count() == 0)
-                {
-                    return;
-                }
-
-                NGIN::Containers::Vector<NGIN::UIntSize> rowScratch;
+            workers.Execute(tasks.Size(), [&](NGIN::UIntSize index) {
+                auto& task = tasks[index];
+                const auto& match = *task.Match;
                 const NGIN::Containers::Vector<NGIN::UIntSize>* rows = nullptr;
                 if constexpr (HasRowFilters)
                 {
-                    rowScratch.Reserve(chunk->Count());
-                    for (NGIN::UIntSize row = 0; row < chunk->Count(); ++row)
-                    {
-                        if (PassesFilters(
-                                *chunk,
-                                row,
-                                selected->TermColumns))
-                        {
-                            rowScratch.EmplaceBack(row);
-                        }
-                    }
-                    if (rowScratch.Size() == 0)
+                    thread_local NGIN::Containers::Vector<NGIN::UIntSize> scratch;
+                    CollectRows(*task.ChunkPtr, match.TermColumns, scratch);
+                    task.Rows = scratch.Size();
+                    if (!task.Rows)
                     {
                         return;
                     }
-                    rows = &rowScratch;
+                    rows = &scratch;
                 }
-
                 ChunkView<Terms...> view {
-                    archetype,
-                    chunk,
-                    rows,
-                    m_world.CurrentChangeVersion(),
-                    selected->TermColumns,
-                };
+                    match.ArchetypePtr, task.ChunkPtr, rows,
+                    m_world.CurrentChangeVersion(), m_world.m_writeSequence, match.TermColumns};
                 function(view);
-                visitedChunks.fetch_add(1, std::memory_order_relaxed);
-                visitedRows.fetch_add(view.Count(), std::memory_order_relaxed);
             });
-            m_lastRunStats.ChunksVisited =
-                visitedChunks.load(std::memory_order_relaxed);
-            m_lastRunStats.RowsVisited =
-                visitedRows.load(std::memory_order_relaxed);
+            if constexpr (HasRowFilters)
+            {
+                for (const auto& task : tasks)
+                {
+                    m_lastRunStats.ChunksVisited += task.Rows != 0;
+                    m_lastRunStats.RowsVisited += task.Rows;
+                }
+            }
+            else
+            {
+                m_lastRunStats.ChunksVisited = tasks.Size();
+                m_lastRunStats.RowsVisited = rowCount;
+            }
         }
 
         template<typename F>
@@ -852,6 +842,10 @@ namespace NGIN::ECS
                     auto count = chunk.Count();
                     if constexpr (HasRowFilters)
                     {
+                        if (!count || !MayMatch(chunk, match.TermColumns))
+                        {
+                            continue;
+                        }
                         count = 0;
                         for (NGIN::UIntSize row = 0; row < chunk.Count(); ++row)
                         {
@@ -898,14 +892,11 @@ namespace NGIN::ECS
                     const NGIN::Containers::Vector<NGIN::UIntSize>* rows = nullptr;
                     if constexpr (HasRowFilters)
                     {
-                        m_rowScratch.Clear();
-                        for (NGIN::UIntSize row = 0; row < chunk->Count(); ++row)
+                        if (!MayMatch(*chunk, match.TermColumns))
                         {
-                            if (PassesFilters(*chunk, row, match.TermColumns))
-                            {
-                                m_rowScratch.EmplaceBack(row);
-                            }
+                            continue;
                         }
+                        CollectRows(*chunk, match.TermColumns, m_rowScratch);
                         if (m_rowScratch.Size() == 0)
                         {
                             continue;
@@ -916,7 +907,7 @@ namespace NGIN::ECS
                         archetype,
                         chunk,
                         rows,
-                        m_world.CurrentChangeVersion(),
+                        m_world.CurrentChangeVersion(), m_world.m_writeSequence,
                         match.TermColumns,
                     };
                     function(view);
@@ -981,12 +972,13 @@ namespace NGIN::ECS
 
         void RefreshPlan()
         {
-            if (m_plan->WorldIdentity == &m_world &&
+            if (m_plan->WorldIdentity == m_world.m_identity &&
                 m_plan->SchemaGeneration == m_world.SchemaGeneration())
             {
                 return;
             }
 
+            m_plan->WorldIdentity = 0;
             m_plan->Matches.Clear();
             const auto& archetypes = m_world.ArchetypesForQuery();
             for (NGIN::UIntSize index = 0; index < archetypes.Size(); ++index)
@@ -1003,7 +995,7 @@ namespace NGIN::ECS
                     m_plan->Matches.EmplaceBack(std::move(match));
                 }
             }
-            m_plan->WorldIdentity = &m_world;
+            m_plan->WorldIdentity = m_world.m_identity;
             m_plan->SchemaGeneration = m_world.SchemaGeneration();
         }
 
@@ -1017,57 +1009,61 @@ namespace NGIN::ECS
                   GetTypeId<typename Terms::Type>())), ...);
         }
 
-        template<typename Term>
-        [[nodiscard]] bool PassesTermFilter(
-            const Chunk& chunk,
-            NGIN::UIntSize row,
-            NGIN::UIntSize column) const noexcept
+        using Columns = std::array<NGIN::UIntSize, sizeof...(Terms)>;
+
+        template<bool Summary, typename Term>
+        [[nodiscard]] bool PassesTermFilter(const Chunk& chunk, NGIN::UIntSize row,
+                                            NGIN::UIntSize column) const noexcept
         {
-            if constexpr (detail::IsChangedForV<typename Term::Type, Term>)
+            constexpr bool changed = detail::IsChangedForV<typename Term::Type, Term>;
+            if constexpr (changed || detail::IsAddedForV<typename Term::Type, Term>)
             {
-                return detail::TickIsAfter(
-                    chunk.ChangedTick(column, row),
-                    m_sinceChangeVersion);
+                const auto baseline = m_scheduled ? m_sinceSequence : m_sinceChangeVersion;
+                if constexpr (Summary)
+                {
+                    return chunk.MayMatch<changed>(column, baseline, m_scheduled);
+                }
+                return detail::TickIsAfter(chunk.FilterTick<changed>(column, row, m_scheduled), baseline);
             }
-            else if constexpr (detail::IsAddedForV<typename Term::Type, Term>)
-            {
-                return detail::TickIsAfter(
-                    chunk.AddedTick(column, row),
-                    m_sinceChangeVersion);
-            }
-            else
-            {
-                return true;
-            }
+            return true;
         }
 
-        template<std::size_t... Indices>
-        [[nodiscard]] bool PassesFiltersImpl(
-            const Chunk& chunk,
-            NGIN::UIntSize row,
-            const std::array<NGIN::UIntSize, sizeof...(Terms)>& columns,
-            std::index_sequence<Indices...>) const noexcept
+        template<bool Summary, std::size_t... Indices>
+        [[nodiscard]] bool PassesFiltersImpl(const Chunk& chunk, NGIN::UIntSize row,
+                                              const Columns& columns,
+                                              std::index_sequence<Indices...>) const noexcept
         {
-            return (PassesTermFilter<Terms>(
-                        chunk,
-                        row,
-                        columns[Indices]) && ...);
+            return (PassesTermFilter<Summary, Terms>(chunk, row, columns[Indices]) && ...);
         }
 
-        [[nodiscard]] bool PassesFilters(
-            const Chunk& chunk,
-            NGIN::UIntSize row,
-            const std::array<NGIN::UIntSize, sizeof...(Terms)>& columns) const noexcept
+        [[nodiscard]] bool MayMatch(const Chunk& chunk, const Columns& columns) const noexcept
         {
-            return PassesFiltersImpl(
-                chunk,
-                row,
-                columns,
-                std::index_sequence_for<Terms...> {});
+            return PassesFiltersImpl<true>(chunk, 0, columns, std::index_sequence_for<Terms...> {});
+        }
+
+        [[nodiscard]] bool PassesFilters(const Chunk& chunk, NGIN::UIntSize row,
+                                         const Columns& columns) const noexcept
+        {
+            return PassesFiltersImpl<false>(chunk, row, columns, std::index_sequence_for<Terms...> {});
+        }
+
+        void CollectRows(const Chunk& chunk, const Columns& columns,
+                         NGIN::Containers::Vector<NGIN::UIntSize>& rows) const
+        {
+            rows.Clear();
+            for (NGIN::UIntSize row = 0; row < chunk.Count(); ++row)
+            {
+                if (PassesFilters(chunk, row, columns))
+                {
+                    rows.EmplaceBack(row);
+                }
+            }
         }
 
         World&                                   m_world;
         NGIN::UInt64                             m_sinceChangeVersion {0};
+        NGIN::UInt64                             m_sinceSequence {0};
+        bool                                     m_scheduled {false};
         const detail::QueryTermMetadata&         m_metadata;
         std::shared_ptr<detail::QueryPlan<Terms...>> m_plan;
         NGIN::Containers::Vector<NGIN::UIntSize> m_rowScratch;

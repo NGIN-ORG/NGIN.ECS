@@ -1,5 +1,6 @@
 #include <NGIN/ECS/Entity.hpp>
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace NGIN::ECS
@@ -46,6 +47,39 @@ namespace NGIN::ECS
         m_states.PushBack(SlotState::Alive);
         ++m_aliveCount;
         return detail::MakeEntityId(index, 1);
+    }
+
+    NGIN::UIntSize EntityAllocator::RequiredCapacity(NGIN::UIntSize count) const
+    {
+        constexpr auto limit = (std::min<NGIN::UInt64>)(
+            detail::kEntityIndexMask + 1, (std::numeric_limits<NGIN::UIntSize>::max)());
+        const auto fresh = count - (std::min)(count, m_freeList.Size());
+        if (fresh > limit - m_generations.Size())
+        {
+            throw std::length_error("Spawn batch exceeds EntityId capacity.");
+        }
+        return m_generations.Size() + fresh;
+    }
+
+    void EntityAllocator::CreateBatch(NGIN::Containers::Vector<EntityId>& output,
+                                      NGIN::UIntSize count) noexcept
+    {
+        m_aliveCount += count;
+        while (count && m_freeList.Size())
+        {
+            const auto index = m_freeList[m_freeList.Size() - 1];
+            m_freeList.PopBack();
+            m_states[index] = SlotState::Alive;
+            output.EmplaceBack(detail::MakeEntityId(index, m_generations[index]));
+            --count;
+        }
+        const auto first = m_generations.Size();
+        for (NGIN::UIntSize offset = 0; offset < count; ++offset)
+        {
+            m_generations.EmplaceBack(1U);
+            m_states.EmplaceBack(SlotState::Alive);
+            output.EmplaceBack(detail::MakeEntityId(first + offset, 1));
+        }
     }
 
     void EntityAllocator::Destroy(EntityId id)

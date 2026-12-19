@@ -25,7 +25,11 @@ This structure-of-arrays layout lets a movement query stream through the two
 columns it needs without loading unrelated component data.
 
 Chunks target 64 KiB of entity, component, and version capacity. A row too
-large for that target gets a one-row chunk.
+large for that target gets a one-row chunk. The added and changed columns
+share a single allocation. Scheduled change filters can allocate extra storage
+beyond this target. Each distinct `Added<T>` or `Changed<T>` filter costs eight
+bytes per reserved row in chunks containing `T`. Systems share that storage.
+`World::Stats().EstimatedStorageBytes` includes it.
 
 ## Structural Changes
 
@@ -36,6 +40,11 @@ archetype only changes that index. The chunk's storage stays in place.
 Spawn maps each argument to its sorted column once per component pack.
 Each world caches the last resolved layout and each archetype caches its last
 add or remove transition. Clearing the world discards those references.
+
+For trivially copyable components, `SpawnBatch` fills one chunk at a time.
+It reuses freed entity indices first, then allocates fresh indices and fills
+each component and version column over the new range. Other batches construct
+individual rows so a throwing copy can be rolled back safely.
 
 Adding or removing one component changes a single position in the sorted
 signature. NGIN.ECS first reserves a row and constructs any new component.
@@ -76,7 +85,15 @@ references are still callback-scoped and must not escape iteration.
 
 Queries cache matching archetypes and component-column positions. Creating a
 new archetype or calling `World::Clear` advances the world's schema generation;
-cached plans notice and refresh automatically.
+cached plans notice and refresh automatically. Both `Each` and explicit
+`System` query parameters retain their plans between runs. Rebinding a
+schedule to another world refreshes the plans and starts fresh change baselines.
+
+Each column summarizes its latest additions and writes. Queries skip chunks
+that cannot pass a change filter, then test individual rows in the remaining
+chunks. Removing a recent row can leave a conservative summary until the next
+write. Parallel iteration rebuilds a list of eligible chunks in reusable storage
+on every run because occupancy can change without a new archetype.
 
 Dense queries iterate physical rows directly. Typed chunk spans expose the
 contiguous columns for high-throughput loops. See [Queries](Queries.md).

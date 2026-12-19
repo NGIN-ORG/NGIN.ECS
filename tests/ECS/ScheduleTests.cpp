@@ -10,6 +10,7 @@
 #include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -469,4 +470,175 @@ TEST_CASE("Deterministic parallel merge is stable for one thousand runs",
         ++index;
     });
     CHECK(index == 2000U);
+}
+
+TEST_CASE("Change filters conflict with writers and observe later stages once",
+          "[ECS][Schedule][ChangeDetection]")
+{
+    using namespace NGIN::ECS;
+    auto verify = [](Executor& executor) {
+        World world;
+        Schedule schedule;
+        const auto id = world.Spawn(A {});
+        std::vector<NGIN::UIntSize> counts;
+        const auto observer = schedule.System("Observe", [&](Query<Changed<A>>& changed) {
+            counts.push_back(changed.Count());
+        });
+        const auto writer = schedule.Each("Write once", [](A& a) { ++a.Value; });
+        bool enabled = true;
+        schedule.RunIf(writer, [&](const RunContext&) { return enabled; });
+        schedule.Build();
+        REQUIRE(schedule.SystemReadCount(observer) == 1);
+        CHECK(schedule.SystemReadAt(observer, 0) == GetTypeId<A>());
+        CHECK(schedule.SystemStage(observer) < schedule.SystemStage(writer));
+        const auto context = AdvanceContext(world);
+        (void)schedule.Run(world, executor, context);
+        enabled = false;
+        (void)schedule.Run(world, executor, context);
+        (void)schedule.Run(world, executor, AdvanceContext(world));
+        CHECK(counts == std::vector<NGIN::UIntSize> {0, 1, 0});
+        CHECK(world.Get<A>(id).Value == 1);
+        CHECK(world.CurrentChangeVersion() == context.ChangeVersion + 1);
+    };
+    SerialExecutor serial;
+    ParallelExecutor parallel {2};
+    verify(serial);
+    verify(parallel);
+}
+
+TEST_CASE("Scheduled filters preserve changes across skipped and failed runs and migration",
+          "[ECS][Schedule][ChangeDetection]")
+{
+    using namespace NGIN::ECS;
+    World world;
+    Schedule schedule;
+    SerialExecutor executor;
+    const auto first = world.Spawn(A {});
+    const auto last = world.Spawn(A {});
+    world.MarkChanged<A>(last);
+    bool fail = false;
+    bool enabled = true;
+    std::vector<EntityId> seen;
+    NGIN::UIntSize added = 0;
+    const auto observer = schedule.System("Observe", [&](Query<Changed<A>>& changes,
+                                                          Query<Added<A>>& additions) {
+        seen.clear();
+        changes.ForEach([&](auto row) { seen.push_back(row.Entity()); });
+        added = additions.Count();
+        if (fail)
+        {
+            throw std::runtime_error("retry");
+        }
+    });
+    schedule.RunIf(observer, [&](const RunContext&) { return enabled; });
+    const auto context = AdvanceContext(world);
+    (void)schedule.Run(world, executor, context);
+    CHECK(seen == std::vector<EntityId> {last});
+    CHECK(added == 2);
+    world.Set(last, A {7});
+    world.Add(first, Tag {});
+    world.Add(last, Tag {});
+    (void)world.SpawnBatch(5000, A {}, Tag {});
+    enabled = false;
+    (void)schedule.Run(world, executor, context);
+    enabled = true;
+    fail = true;
+    CHECK_THROWS_AS(schedule.Run(world, executor, AdvanceContext(world)), std::runtime_error);
+    fail = false;
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    CHECK(seen == std::vector<EntityId> {last});
+    CHECK(added == 5000);
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    CHECK(seen.empty());
+    CHECK(added == 0);
+}
+
+TEST_CASE("Scheduled query parameters refresh independently across clear and world reuse",
+          "[ECS][Schedule][Cache]")
+{
+    using namespace NGIN::ECS;
+    Schedule schedule;
+    SerialExecutor executor;
+    NGIN::UIntSize count = 0;
+    NGIN::UIntSize recent = 0;
+    (void)schedule.System("Count", [&](Query<Read<A>>& all, Query<Added<A>>& added) {
+        count = all.Count();
+        recent = added.Count();
+    });
+    std::optional<World> world;
+    auto run = [&](NGIN::UIntSize total, NGIN::UIntSize additions) {
+        (void)schedule.Run(*world, executor, AdvanceContext(*world));
+        CHECK(count == total);
+        CHECK(recent == additions);
+    };
+    world.emplace();
+    (void)world->Spawn(A {});
+    run(1, 1);
+    run(1, 0);
+    (void)world->Spawn(A {}, B {});
+    run(2, 1);
+    world->Clear();
+    (void)world->Spawn(A {});
+    run(1, 1);
+    world.emplace();
+    (void)world->Spawn(B {});
+    (void)world->Spawn(A {}, B {});
+    (void)world->Spawn(A {}, Tag {});
+    (void)world->Spawn(Tag {});
+    run(2, 2);
+}
+
+TEST_CASE("Deferred additions are visible after the recording system completes",
+          "[ECS][Schedule][ChangeDetection]")
+{
+    using namespace NGIN::ECS;
+    World world;
+    Schedule schedule;
+    SerialExecutor executor;
+    std::vector<NGIN::UIntSize> counts;
+    (void)schedule.System("Spawn", [&](Query<Added<A>>& query, Commands& commands) {
+        counts.push_back(query.Count());
+        if (counts.size() == 1)
+        {
+            (void)commands.Spawn(A {});
+        }
+    });
+    const auto context = AdvanceContext(world);
+    for (int pass = 0; pass < 3; ++pass)
+    {
+        (void)schedule.Run(world, executor, context);
+    }
+    CHECK(counts == std::vector<NGIN::UIntSize> {0, 1, 0});
+}
+
+TEST_CASE("Parallel Each filters and direct queries preserve separate change clocks",
+          "[ECS][Schedule][ChangeDetection][ParallelChunks]")
+{
+    using namespace NGIN::ECS;
+    World world;
+    Schedule schedule;
+    ParallelExecutor executor {2};
+    const auto ids = world.SpawnBatch(10000, A {}, B {});
+    const auto before = world.Stats().EstimatedStorageBytes;
+    const auto observe = schedule.Each<Changed<A>>("Observe", [](B& output) { ++output.Value; });
+    schedule.SetIterationPolicy(observe, IterationPolicy::ParallelChunks, 1);
+    const auto context = AdvanceContext(world);
+    (void)schedule.Run(world, executor, context);
+    CHECK(world.Stats().EstimatedStorageBytes > before);
+    world.GetMutable<A>(ids[0]).Value = 1;
+    world.MarkChanged<A>(ids[9999]);
+    (void)schedule.Run(world, executor, context);
+    (void)schedule.Run(world, executor, context);
+    CHECK(world.Get<B>(ids[0]).Value == 1);
+    CHECK(world.Get<B>(ids[1]).Value == 0);
+    CHECK(world.Get<B>(ids[9999]).Value == 1);
+    CHECK(Query<Changed<A>> {world}.Count() == 2);
+    CHECK(Query<Changed<B>> {world}.Count() == 2);
+    Query<Write<A>> all {world};
+    all.ForEachChunk([](const auto& chunk) { (void)chunk.template WriteSpan<A>(); });
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    CHECK(world.Get<B>(ids[0]).Value == 2);
+    CHECK(world.Get<B>(ids[1]).Value == 1);
+    CHECK(world.Get<B>(ids[9999]).Value == 2);
+    CHECK_FALSE(Query<Changed<A>> {world}.Any());
 }

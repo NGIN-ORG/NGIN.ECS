@@ -307,3 +307,41 @@ TEST_CASE("Count and Any honor filters, versions, reservations and plan refresh"
     (void)world.Spawn(Transform {});
     CHECK(active.Count() == 1);
 }
+
+TEST_CASE("Parallel plans skip empty and unchanged chunks and survive changes in occupancy",
+          "[ECS][Query][ParallelChunks]")
+{
+    using namespace NGIN::ECS;
+    World world;
+    world.ReserveArchetype<Transform>(20000);
+    const auto ids = world.SpawnBatch(7000, Transform {});
+    const auto tagged = world.Spawn(Transform {}, PlayerTag {});
+    world.AdvanceChangeVersion();
+    world.MarkChanged<Transform>(ids[0]);
+    world.MarkChanged<Transform>(ids[6999]);
+    world.MarkChanged<Transform>(tagged);
+    detail::WorkerPool workers {2};
+    Query<Write<Transform>, Changed<Transform>> query {world};
+    const auto run = [&] {
+        query.ForEachParallel(workers, 1, [](auto row) {
+            ++row.template Get<Transform>().x;
+        });
+    };
+    run();
+    CHECK(query.LastRunStats().RowsVisited == 3);
+    CHECK(query.LastRunStats().ChunksVisited == 3);
+    CHECK(world.Get<Transform>(ids[0]).x == 1);
+    CHECK(world.Get<Transform>(ids[1]).x == 0);
+    CHECK(world.Get<Transform>(ids[6999]).x == 1);
+    CHECK(world.Get<Transform>(tagged).x == 1);
+    world.Despawn(ids[0]);
+    world.Despawn(tagged);
+    world.Add(ids[6999], Velocity {});
+    run();
+    CHECK(query.LastRunStats().RowsVisited == 1);
+    CHECK(world.Get<Transform>(ids[6999]).x == 2);
+    world.Clear();
+    run();
+    CHECK(query.LastRunStats().ChunksVisited == 0);
+    CHECK(query.LastRunStats().RowsVisited == 0);
+}

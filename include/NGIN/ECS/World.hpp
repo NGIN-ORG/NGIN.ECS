@@ -132,26 +132,60 @@ namespace NGIN::ECS
             // population in one allocation. Recycled slots count as capacity.
             constexpr NGIN::UInt64 limit = (std::min<NGIN::UInt64>)(
                 detail::kEntityIndexMask + 1, kInvalidIndex);
-            if (count > limit - AliveCount())
-            {
-                throw std::length_error("Spawn batch exceeds EntityId capacity.");
-            }
-            const auto required = static_cast<NGIN::UIntSize>(AliveCount() + count);
+            // Retired indices are neither alive nor reusable. Reserve against
+            // the actual high water mark so the bulk path cannot allocate mid-run.
+            const auto required = m_entities.RequiredCapacity(count);
             if (required > m_slots.Capacity())
             {
                 const NGIN::UInt64 capacity = m_slots.Capacity();
                 const auto growth = (std::min)(limit, capacity + capacity / 2);
                 ReserveEntities((std::max)(static_cast<NGIN::UIntSize>(growth), required));
             }
+            else
+            {
+                m_entities.Reserve(required);
+            }
 
             NGIN::Containers::Vector<EntityId> entities;
             entities.Reserve(count);
             try
             {
-                for (NGIN::UIntSize index = 0; index < count; ++index)
+                if constexpr ((std::is_trivially_copyable_v<Cs> && ...))
                 {
-                    entities.EmplaceBack(
-                        SpawnRow(archetype, layout, components...));
+                    while (entities.Size() < count)
+                    {
+                        auto* chunk = archetype.EnsureChunkWithRoom();
+                        const auto row = chunk->Count();
+                        const auto length = (std::min)(count - entities.Size(), chunk->Capacity() - row);
+                        const auto first = entities.Size();
+                        m_entities.CreateBatch(entities, length);
+                        chunk->AppendEntities({entities.data() + first, length});
+                        [[maybe_unused]] NGIN::UIntSize argument = 0;
+                        (InitializeRange(*chunk, row, length, layout.Columns[argument++], components), ...);
+                        for (NGIN::UIntSize offset = 0; offset < length; ++offset)
+                        {
+                            const auto id = entities[first + offset];
+                            const EntitySlot slot {chunk, static_cast<NGIN::UInt32>(row + offset),
+                                                   GetEntityGeneration(id)};
+                            const auto index = GetEntityIndex(id);
+                            if (index == m_slots.Size())
+                            {
+                                m_slots.EmplaceBack(slot);
+                            }
+                            else
+                            {
+                                EnsureEntitySlot(id);
+                                m_slots[index] = slot;
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    for (NGIN::UIntSize index = 0; index < count; ++index)
+                    {
+                        entities.EmplaceBack(SpawnRow(archetype, layout, components...));
+                    }
                 }
             }
             catch (...)
@@ -276,7 +310,7 @@ namespace NGIN::ECS
             }
 
             auto* chunk = slot->ChunkPtr;
-            chunk->SetChangedTick(column, slot->RowIndex, m_currentChangeVersion);
+            chunk->SetChangedTick(column, slot->RowIndex, m_currentChangeVersion, m_writeSequence);
             return chunk->ComponentAt<Component>(column, slot->RowIndex);
         }
 
@@ -394,7 +428,7 @@ namespace NGIN::ECS
                     info.RelocateConstruct(component, replacement);
                 }
             }
-            chunk->SetChangedTick(column, slot->RowIndex, m_currentChangeVersion);
+            chunk->SetChangedTick(column, slot->RowIndex, m_currentChangeVersion, m_writeSequence);
         }
 
         template<typename T>
@@ -408,7 +442,7 @@ namespace NGIN::ECS
             chunk->SetChangedTick(
                 column,
                 slot->RowIndex,
-                m_currentChangeVersion);
+                m_currentChangeVersion, m_writeSequence);
         }
 
         [[nodiscard]] WorldStats Stats() const noexcept
@@ -578,8 +612,22 @@ namespace NGIN::ECS
                 auto* destination = chunk.ComponentAt<Component>(column, row);
                 ConstructValue(destination, std::forward<T>(value));
             }
-            chunk.SetAddedTick(column, row, m_currentChangeVersion);
-            chunk.SetChangedTick(column, row, 0);
+            chunk.InitializeRowTicks(column, row, m_currentChangeVersion, m_writeSequence);
+        }
+
+        template<typename T>
+        void InitializeRange(Chunk& chunk, NGIN::UIntSize row, NGIN::UIntSize count,
+                             NGIN::UIntSize column, const T& prototype) noexcept
+        {
+            if constexpr (!std::is_empty_v<T>)
+            {
+                auto* output = static_cast<std::byte*>(chunk.ComponentPtr(column, row));
+                for (NGIN::UIntSize offset = 0; offset < count; ++offset)
+                {
+                    std::memcpy(output + offset * sizeof(T), std::addressof(prototype), sizeof(T));
+                }
+            }
+            chunk.InitializeTicks(column, row, count, m_currentChangeVersion, m_writeSequence);
         }
 
         template<typename... Cs>
@@ -696,6 +744,10 @@ namespace NGIN::ECS
             m_archetypes.EmplaceBack(NGIN::Memory::MakeScoped<Archetype>(signature, std::move(components)));
             try
             {
+                for (const auto& filter : m_filters)
+                {
+                    m_archetypes[archetypeIndex]->TrackFilter(filter);
+                }
                 m_archIndex.Insert(signature, archetypeIndex);
             }
             catch (...)
@@ -825,6 +877,19 @@ namespace NGIN::ECS
             RemoveSourceRow(source);
         }
 
+        void TrackFilter(detail::TrackedFilter filter)
+        {
+            if (std::find(m_filters.begin(), m_filters.end(), filter) != m_filters.end())
+            {
+                return;
+            }
+            for (auto& archetype : m_archetypes)
+            {
+                archetype->TrackFilter(filter);
+            }
+            m_filters.EmplaceBack(filter);
+        }
+
         void ValidateStructuralMutation() const
         {
             if (m_commandApplication)
@@ -914,6 +979,10 @@ namespace NGIN::ECS
         NGIN::Containers::FlatHashMap<
             TransitionKey, NGIN::Memory::Scoped<TransitionPlan>, TransitionKeyHash>
                                                                     m_transitionPlans;
+        inline static std::atomic<NGIN::UInt64>                      s_nextIdentity {1};
+        const NGIN::UInt64                                           m_identity {s_nextIdentity.fetch_add(1, std::memory_order_relaxed)};
+        NGIN::Containers::Vector<detail::TrackedFilter>               m_filters;
+        NGIN::UInt64                                                 m_writeSequence {1};
         NGIN::UInt64                                                 m_currentChangeVersion {1};
         NGIN::UInt64                                                 m_previousChangeVersion {0};
         NGIN::UInt64                                                 m_schemaGeneration {1};

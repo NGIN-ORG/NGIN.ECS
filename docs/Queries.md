@@ -66,7 +66,8 @@ even for `Write<T>`. Each call refreshes the query plan if needed and updates
 
 ## Use Queries In Systems
 
-The schedule supplies and caches a query parameter for you:
+The schedule caches a separate plan for each query parameter. Each run binds
+the plan to the current world and the system's last successful change baseline.
 
 ```cpp
 schedule.System(
