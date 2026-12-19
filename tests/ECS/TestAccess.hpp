@@ -18,6 +18,11 @@ namespace NGIN::ECS::detail
 
     struct WorldTestAccess
     {
+        static void SetSequence(World& world, NGIN::UInt64 sequence) noexcept
+        {
+            world.m_writeSequence = sequence;
+        }
+
         static void SetTicks(
             World& world,
             NGIN::UInt64 current,

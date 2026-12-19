@@ -5,6 +5,7 @@
 #include <NGIN/Meta/TypeName.hpp>
 #include <NGIN/Meta/TypeTraits.hpp>
 
+#include <cstddef>
 #include <cstring>
 #include <new>
 #include <string_view>
@@ -18,6 +19,8 @@ namespace NGIN::ECS
     using CopyConstructFn     = void (*)(void* destination, const void* source);
     using MoveConstructFn     = void (*)(void* destination, void* source);
     using RelocateConstructFn = void (*)(void* destination, void* source) noexcept;
+    using MigrateFn           = void (*)(void* destination, NGIN::UIntSize destinationRow,
+                                       void* source, NGIN::UIntSize row, NGIN::UIntSize last) noexcept;
     using DestroyFn           = void (*)(void* instance) noexcept;
 
     template<typename T>
@@ -46,6 +49,7 @@ namespace NGIN::ECS
         MoveConstructFn     MoveConstruct {nullptr};
         RelocateConstructFn RelocateConstruct {nullptr};
         DestroyFn           Destroy {nullptr};
+        MigrateFn           Migrate {nullptr};
     };
 
     namespace detail
@@ -66,6 +70,7 @@ namespace NGIN::ECS
                    static_cast<bool>(left.CopyConstruct) == static_cast<bool>(right.CopyConstruct) &&
                    static_cast<bool>(left.MoveConstruct) == static_cast<bool>(right.MoveConstruct) &&
                    static_cast<bool>(left.RelocateConstruct) == static_cast<bool>(right.RelocateConstruct) &&
+                   static_cast<bool>(left.Migrate) == static_cast<bool>(right.Migrate) &&
                    static_cast<bool>(left.Destroy) == static_cast<bool>(right.Destroy);
         }
 
@@ -91,7 +96,12 @@ namespace NGIN::ECS
         template<typename T>
         inline void RelocateConstructImpl(void* destination, void* source) noexcept
         {
-            if constexpr (std::is_nothrow_move_constructible_v<T>)
+            if constexpr (NGIN::Meta::TypeTraits<T>::IsBitwiseRelocatable())
+            {
+                std::memcpy(destination, source, sizeof(T));
+                return;
+            }
+            else if constexpr (std::is_nothrow_move_constructible_v<T>)
             {
                 ::new (destination) T(std::move(*static_cast<T*>(source)));
             }
@@ -119,9 +129,16 @@ namespace NGIN::ECS
         }
 
         template<typename T>
-        inline void BitwiseRelocateImpl(void* destination, void* source) noexcept
+        inline void MigrateImpl(void* destination, NGIN::UIntSize destinationRow, void* source,
+                                NGIN::UIntSize row, NGIN::UIntSize last) noexcept
         {
-            std::memcpy(destination, source, sizeof(T));
+            auto* data = static_cast<std::byte*>(source);
+            auto* value = data + row * sizeof(T);
+            RelocateConstructImpl<T>(static_cast<std::byte*>(destination) + destinationRow * sizeof(T), value);
+            if (row != last)
+            {
+                RelocateConstructImpl<T>(value, data + last * sizeof(T));
+            }
         }
 
         template<typename T>
@@ -166,14 +183,8 @@ namespace NGIN::ECS
 
         if constexpr (!std::is_empty_v<Component>)
         {
-            if constexpr (NGIN::Meta::TypeTraits<Component>::IsBitwiseRelocatable())
-            {
-                info.RelocateConstruct = &detail::BitwiseRelocateImpl<Component>;
-            }
-            else
-            {
-                info.RelocateConstruct = &detail::RelocateConstructImpl<Component>;
-            }
+            info.RelocateConstruct = &detail::RelocateConstructImpl<Component>;
+            info.Migrate = &detail::MigrateImpl<Component>;
 
             if constexpr (std::is_copy_constructible_v<Component>)
             {

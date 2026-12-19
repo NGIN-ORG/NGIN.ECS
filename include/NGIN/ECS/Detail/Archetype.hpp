@@ -156,7 +156,7 @@ namespace NGIN::ECS
 
             (void)CheckedMultiply(sizeof(EntityId), capacity);
             m_columns.Reserve(components.Size());
-            m_entities.Reserve(capacity);
+            m_entities = std::make_unique<EntityId[]>(capacity);
             try
             {
                 // One allocation holds both contiguous tick arrays for all columns.
@@ -220,8 +220,8 @@ namespace NGIN::ECS
             for (NGIN::UIntSize index = 0; index < m_columns.Size(); ++index)
             {
                 const auto& column = m_columns[index];
-                bytes += (2U + bool(column.Added.Sequence) + bool(column.Changed.Sequence)) *
-                         sizeof(NGIN::UInt64) * m_capacity;
+                bytes += (2 * sizeof(NGIN::UInt64) + column.Added.BytesPerRow() +
+                          column.Changed.BytesPerRow()) * m_capacity;
                 if (!m_columns[index].Info.IsEmpty)
                 {
                     bytes += m_columns[index].Info.Size * m_capacity;
@@ -231,7 +231,7 @@ namespace NGIN::ECS
         }
 
         [[nodiscard]] EntityId EntityAt(NGIN::UIntSize row) const noexcept { return m_entities[row]; }
-        [[nodiscard]] const EntityId* Entities() const noexcept { return m_entities.data(); }
+        [[nodiscard]] const EntityId* Entities() const noexcept { return m_entities.get(); }
 
         [[nodiscard]] bool HasColumn(NGIN::UIntSize columnIndex) const noexcept
         {
@@ -308,7 +308,7 @@ namespace NGIN::ECS
         friend class Archetype;
 
         // Allocate a finer clock only for scheduled filters, before dispatch.
-        void TrackFilter(detail::TrackedFilter filter)
+        void TrackFilter(detail::TrackedFilter filter, bool wide)
         {
             const auto index = FindColumnIndex(filter.Type);
             if (index == kInvalidIndex)
@@ -319,15 +319,25 @@ namespace NGIN::ECS
             auto& versions = filter.Changed ? column.Changed : column.Added;
             if (!versions.Sequence)
             {
-                versions.Sequence = std::make_unique_for_overwrite<NGIN::UInt64[]>(m_capacity);
+                auto low = std::make_unique_for_overwrite<NGIN::UInt32[]>(m_capacity);
+                if (wide)
+                {
+                    versions.High = std::make_unique_for_overwrite<NGIN::UInt32[]>(m_capacity);
+                }
+                versions.Sequence = std::move(low);
+            }
+            else if (wide)
+            {
+                versions.Widen(m_capacity);
             }
             // Registration can be retried after another chunk failed to allocate.
             // Rebuild from the current rows, including any intervening migrations.
             versions.LatestSequence = 0;
             for (NGIN::UIntSize row = 0; row < m_count; ++row)
             {
-                versions.Sequence[row] = !filter.Changed || column.ChangedTicks[row] != 0 ? 1 : 0;
-                versions.LatestSequence |= versions.Sequence[row];
+                const auto initial = !filter.Changed || column.ChangedTicks[row] != 0 ? 1U : 0U;
+                versions.Store(row, initial);
+                versions.LatestSequence |= initial;
             }
         }
 
@@ -347,7 +357,7 @@ namespace NGIN::ECS
             const auto& column = m_columns[index];
             if (scheduled)
             {
-                return (Changed ? column.Changed : column.Added).Sequence[row];
+                return (Changed ? column.Changed : column.Added).Load(row);
             }
             return Changed ? column.ChangedTicks[row] : column.AddedTicks[row];
         }
@@ -361,12 +371,12 @@ namespace NGIN::ECS
             column.Added.Latest = tick;
             if (column.Added.Sequence) [[unlikely]]
             {
-                column.Added.Sequence[row] = sequence;
+                column.Added.Store(row, sequence);
                 column.Added.LatestSequence = sequence;
             }
             if (column.Changed.Sequence) [[unlikely]]
             {
-                column.Changed.Sequence[row] = 0;
+                column.Changed.Store(row, 0);
             }
         }
 
@@ -379,7 +389,7 @@ namespace NGIN::ECS
             column.Added.Record(row, count, tick, sequence);
             if (column.Changed.Sequence)
             {
-                std::fill_n(column.Changed.Sequence.get() + row, count, 0);
+                column.Changed.Fill(row, count, 0);
             }
         }
 
@@ -391,7 +401,7 @@ namespace NGIN::ECS
             column.Changed.Latest = tick;
             if (column.Changed.Sequence) [[unlikely]]
             {
-                column.Changed.Sequence[row] = sequence;
+                column.Changed.Store(row, sequence);
                 column.Changed.LatestSequence = sequence;
             }
         }
@@ -412,23 +422,19 @@ namespace NGIN::ECS
                 throw std::out_of_range("Chunk is full.");
             }
             const auto row = m_count;
-            m_entities.EmplaceBack(entityId);
+            m_entities[row] = entityId;
             ++m_count;
             return row;
         }
 
         void AppendEntities(std::span<const EntityId> entities) noexcept
         {
-            for (const auto entity : entities)
-            {
-                m_entities.EmplaceBack(entity);
-            }
+            std::copy(entities.begin(), entities.end(), m_entities.get() + m_count);
             m_count += entities.size();
         }
 
         void DiscardLastRow() noexcept
         {
-            m_entities.PopBack();
             --m_count;
         }
 
@@ -445,40 +451,45 @@ namespace NGIN::ECS
             DiscardLastRow();
         }
 
-        // The signatures are sorted and differ by exactly one column. The
-        // added value has already been constructed, so relocation cannot fail.
-        void RelocateRowTo(
-            NGIN::UIntSize row,
-            Chunk& destination,
-            NGIN::UIntSize destinationRow,
-            NGIN::UIntSize addedColumn,
-            NGIN::UIntSize removedColumn) noexcept
+        // A transition consumes the source row. Fill its hole while the
+        // source column and its version pointers are still in hand.
+        template<bool Adding>
+        [[nodiscard]] EntityId RelocateRowTo(
+            NGIN::UIntSize row, Chunk& destination, NGIN::UIntSize destinationRow,
+            NGIN::UIntSize changedColumn) noexcept
         {
-            NGIN::UIntSize target = 0;
-            for (NGIN::UIntSize index = 0; index < m_columns.Size(); ++index)
+            const auto last = m_count - 1;
+            const auto retained = Adding ? m_columns.Size() : destination.m_columns.Size();
+            for (NGIN::UIntSize index = 0; index < retained; ++index)
             {
-                if (index == removedColumn)
-                {
-                    DestroyElement(index, row);
-                    continue;
-                }
-                if (target == addedColumn)
-                {
-                    ++target;
-                }
-                auto& source = m_columns[index];
-                auto& output = destination.m_columns[target++];
+                const auto shifted = index + static_cast<NGIN::UIntSize>(index >= changedColumn);
+                auto& source = m_columns[Adding ? index : shifted];
+                auto& output = destination.m_columns[Adding ? shifted : index];
                 if (!source.Info.IsEmpty)
                 {
-                    source.Info.RelocateConstruct(
-                        static_cast<std::byte*>(output.Data) + destinationRow * source.Info.Size,
-                        static_cast<std::byte*>(source.Data) + row * source.Info.Size);
+                    source.Info.Migrate(output.Data, destinationRow, source.Data, row, last);
                 }
-                output.AddedTicks[destinationRow] = source.AddedTicks[row];
-                output.ChangedTicks[destinationRow] = source.ChangedTicks[row];
-                output.Added.Import(source.Added, row, destinationRow, source.AddedTicks[row]);
-                output.Changed.Import(source.Changed, row, destinationRow, source.ChangedTicks[row]);
+                const auto added = source.AddedTicks[row];
+                const auto changed = source.ChangedTicks[row];
+                output.AddedTicks[destinationRow] = added;
+                output.ChangedTicks[destinationRow] = changed;
+                output.Added.Import(source.Added, row, destinationRow, last, added);
+                output.Changed.Import(source.Changed, row, destinationRow, last, changed);
+                if (row != last)
+                {
+                    source.AddedTicks[row] = source.AddedTicks[last];
+                    source.ChangedTicks[row] = source.ChangedTicks[last];
+                }
             }
+            if constexpr (!Adding)
+            {
+                DestroyElement(changedColumn, row);
+                if (row != last)
+                {
+                    FillHole(m_columns[changedColumn], last, row);
+                }
+            }
+            return FinishRemoval(row, last);
         }
 
         void DestroyRow(NGIN::UIntSize row) noexcept
@@ -493,26 +504,18 @@ namespace NGIN::ECS
             }
         }
 
-        // Called only once the old row has been destroyed or relocated.
+        // Called after destruction. Migration fills the same hole in its own loop.
         [[nodiscard]] EntityId FillVacatedRow(NGIN::UIntSize row) noexcept
         {
-            const auto lastRow = m_count - 1;
-            EntityId moved;
-            if (row != lastRow)
+            const auto last = m_count - 1;
+            if (row != last)
             {
-                moved = m_entities[lastRow];
-                for (NGIN::UIntSize columnIndex = 0; columnIndex < m_columns.Size(); ++columnIndex)
+                for (auto& column : m_columns)
                 {
-                    MoveElement(columnIndex, lastRow, row);
-                    m_columns[columnIndex].AddedTicks[row]   = m_columns[columnIndex].AddedTicks[lastRow];
-                    m_columns[columnIndex].ChangedTicks[row] = m_columns[columnIndex].ChangedTicks[lastRow];
-                    m_columns[columnIndex].Added.SwapRemove(lastRow, row);
-                    m_columns[columnIndex].Changed.SwapRemove(lastRow, row);
+                    FillHole(column, last, row);
                 }
-                m_entities[row] = moved;
             }
-            DiscardLastRow();
-            return moved;
+            return FinishRemoval(row, last);
         }
 
         void Reset() noexcept
@@ -524,7 +527,6 @@ namespace NGIN::ECS
                     DestroyRow(row);
                 }
             }
-            m_entities.Clear();
             m_count = 0;
         }
 
@@ -533,7 +535,47 @@ namespace NGIN::ECS
         {
             NGIN::UInt64 Latest {0};
             NGIN::UInt64 LatestSequence {0};
-            std::unique_ptr<NGIN::UInt64[]> Sequence;
+            std::unique_ptr<NGIN::UInt32[]> Sequence;
+            std::unique_ptr<NGIN::UInt32[]> High;
+
+            [[nodiscard]] NGIN::UIntSize BytesPerRow() const noexcept
+            {
+                return (bool(Sequence) + bool(High)) * sizeof(NGIN::UInt32);
+            }
+
+            // Before the first 32-bit carry, all existing high words are zero.
+            // Prepare them outside the no-throw mutation and relocation paths.
+            void Widen(NGIN::UIntSize capacity)
+            {
+                if (Sequence && !High)
+                {
+                    High = std::make_unique<NGIN::UInt32[]>(capacity);
+                }
+            }
+
+            [[nodiscard]] NGIN::UInt64 Load(NGIN::UIntSize row) const noexcept
+            {
+                const NGIN::UInt64 low = Sequence[row];
+                return High ? low | (NGIN::UInt64 {High[row]} << 32) : low;
+            }
+
+            void Store(NGIN::UIntSize row, NGIN::UInt64 sequence) noexcept
+            {
+                Sequence[row] = static_cast<NGIN::UInt32>(sequence);
+                if (High) [[unlikely]]
+                {
+                    High[row] = static_cast<NGIN::UInt32>(sequence >> 32);
+                }
+            }
+
+            void Fill(NGIN::UIntSize row, NGIN::UIntSize count, NGIN::UInt64 sequence) noexcept
+            {
+                std::fill_n(Sequence.get() + row, count, static_cast<NGIN::UInt32>(sequence));
+                if (High) [[unlikely]]
+                {
+                    std::fill_n(High.get() + row, count, static_cast<NGIN::UInt32>(sequence >> 32));
+                }
+            }
 
             void Record(NGIN::UIntSize row, NGIN::UIntSize count, NGIN::UInt64 tick,
                         NGIN::UInt64 sequence) noexcept
@@ -541,28 +583,33 @@ namespace NGIN::ECS
                 Latest = tick;
                 if (Sequence) [[unlikely]]
                 {
-                    std::fill_n(Sequence.get() + row, count, sequence);
+                    Fill(row, count, sequence);
                     LatestSequence = sequence;
                 }
             }
 
             // Migration can bring older values into a newer chunk. Removal
             // may leave an overestimate, which only costs an extra row scan.
-            void Import(const Versions& source, NGIN::UIntSize from, NGIN::UIntSize to,
-                        NGIN::UInt64 tick) noexcept
+            void Import(Versions& source, NGIN::UIntSize from, NGIN::UIntSize to,
+                        NGIN::UIntSize last, NGIN::UInt64 tick) noexcept
             {
                 if (detail::TickIsAfter(tick, Latest))
                 {
                     Latest = tick;
                 }
+                // A failed filter registration can leave only one chunk tracked.
                 if (Sequence) [[unlikely]]
                 {
-                    const auto sequence = source.Sequence ? source.Sequence[from] : 0;
-                    Sequence[to] = sequence;
+                    const auto sequence = source.Sequence ? source.Load(from) : 0;
+                    Store(to, sequence);
                     if (detail::TickIsAfter(sequence, LatestSequence))
                     {
                         LatestSequence = sequence;
                     }
+                }
+                if (from != last)
+                {
+                    source.SwapRemove(last, from);
                 }
             }
 
@@ -571,6 +618,10 @@ namespace NGIN::ECS
                 if (Sequence) [[unlikely]]
                 {
                     Sequence[to] = Sequence[from];
+                    if (High) [[unlikely]]
+                    {
+                        High[to] = High[from];
+                    }
                 }
             }
         };
@@ -595,20 +646,30 @@ namespace NGIN::ECS
             column.Info.Destroy(ComponentPtr(columnIndex, row));
         }
 
-        void MoveElement(NGIN::UIntSize columnIndex,
-                         NGIN::UIntSize sourceRow,
-                         NGIN::UIntSize destinationRow) noexcept
+        static void FillHole(Column& column, NGIN::UIntSize last, NGIN::UIntSize row) noexcept
         {
-            auto& column = m_columns[columnIndex];
-            if (column.Info.IsEmpty)
+            if (!column.Info.IsEmpty)
             {
-                return;
+                auto* data = static_cast<std::byte*>(column.Data);
+                column.Info.RelocateConstruct(data + row * column.Info.Size,
+                                              data + last * column.Info.Size);
             }
+            column.AddedTicks[row] = column.AddedTicks[last];
+            column.ChangedTicks[row] = column.ChangedTicks[last];
+            column.Added.SwapRemove(last, row);
+            column.Changed.SwapRemove(last, row);
+        }
 
-            auto* data = static_cast<std::byte*>(column.Data);
-            column.Info.RelocateConstruct(
-                data + destinationRow * column.Info.Size,
-                data + sourceRow * column.Info.Size);
+        [[nodiscard]] EntityId FinishRemoval(NGIN::UIntSize row, NGIN::UIntSize last) noexcept
+        {
+            EntityId moved;
+            if (row != last)
+            {
+                moved = m_entities[last];
+                m_entities[row] = moved;
+            }
+            DiscardLastRow();
+            return moved;
         }
 
         [[nodiscard]] static NGIN::UIntSize CheckedMultiply(NGIN::UIntSize left,
@@ -644,7 +705,7 @@ namespace NGIN::ECS
         NGIN::UInt64*                          m_ticks {nullptr};
         NGIN::UIntSize                         m_tickBytes {0};
         NGIN::Containers::Vector<Column>       m_columns;
-        NGIN::Containers::Vector<EntityId>     m_entities;
+        std::unique_ptr<EntityId[]>            m_entities;
         NGIN::UIntSize                         m_count {0};
         NGIN::UIntSize                         m_capacity {0};
         bool                                   m_needsDestruction {false};
@@ -783,17 +844,23 @@ namespace NGIN::ECS
 
         [[nodiscard]] ArchetypeRowAddress BeginRow(EntityId entityId)
         {
+            // Stay on the current chunk until it fills. Enter the allocation
+            // path only for growth or first use of a reserved chunk.
+            if (m_nextChunkWithRoom < m_chunks.Size())
+            {
+                auto* chunk = m_chunks[m_nextChunkWithRoom].Get();
+                if (chunk->Count() != 0 && chunk->HasRoom()) [[likely]]
+                {
+                    return {chunk, chunk->BeginRow(entityId)};
+                }
+            }
             auto* chunk = EnsureChunkWithRoom();
             return {chunk, chunk->BeginRow(entityId)};
         }
 
-        void RemoveVacatedRow(Chunk& chunk, NGIN::UIntSize rowIndex, auto&& onSwap)
+        void AfterRemoval(Chunk& chunk) noexcept
         {
             const auto chunkIndex = chunk.Index();
-            if (const auto moved = chunk.FillVacatedRow(rowIndex))
-            {
-                onSwap(moved, rowIndex);
-            }
 
             // All chunks before the cursor are full. A removal can open an
             // earlier hole, or move a partially filled tail into that hole.
@@ -825,7 +892,10 @@ namespace NGIN::ECS
             }
             for (auto& chunk : m_chunks)
             {
-                chunk->TrackFilter(filter);
+                if (chunk->Count())
+                {
+                    chunk->TrackFilter(filter, m_wideSequences);
+                }
             }
             if (std::find(m_filters.begin(), m_filters.end(), filter) == m_filters.end())
             {
@@ -838,11 +908,34 @@ namespace NGIN::ECS
             auto chunk = NGIN::Memory::MakeScoped<Chunk>(m_components, capacity);
             chunk->m_owner = this;
             chunk->m_index = m_chunks.Size();
-            for (const auto& filter : m_filters)
-            {
-                chunk->TrackFilter(filter);
-            }
             m_chunks.EmplaceBack(std::move(chunk));
+        }
+
+        void WidenSequences()
+        {
+            for (auto& chunk : m_chunks)
+            {
+                for (auto& column : chunk->m_columns)
+                {
+                    column.Added.Widen(chunk->Capacity());
+                    column.Changed.Widen(chunk->Capacity());
+                }
+            }
+            m_wideSequences = true;
+        }
+
+        // Reserving an archetype does not allocate per-system sequences.
+        // Allocate before publishing the first live row (including bulk spawn).
+        Chunk* PrepareChunk(Chunk* chunk)
+        {
+            if (chunk->Count() == 0)
+            {
+                for (const auto& filter : m_filters)
+                {
+                    chunk->TrackFilter(filter, m_wideSequences);
+                }
+            }
+            return chunk;
         }
 
         [[nodiscard]] Chunk* EnsureChunkWithRoom()
@@ -852,12 +945,12 @@ namespace NGIN::ECS
                 auto* chunk = m_chunks[m_nextChunkWithRoom].Get();
                 if (chunk->HasRoom())
                 {
-                    return chunk;
+                    return PrepareChunk(chunk);
                 }
                 ++m_nextChunkWithRoom;
             }
             AppendChunk(ComputeCapacityForChunkBytes(kDefaultChunkBytes));
-            return m_chunks[m_nextChunkWithRoom].Get();
+            return PrepareChunk(m_chunks[m_nextChunkWithRoom].Get());
         }
 
     private:
@@ -870,6 +963,7 @@ namespace NGIN::ECS
         NGIN::Containers::Vector<NGIN::Memory::Scoped<Chunk>>   m_chunks;
         NGIN::UIntSize                                          m_reservedChunkFloor {0};
         NGIN::UIntSize                                          m_nextChunkWithRoom {0};
+        bool                                                    m_wideSequences {false};
     };
 }
 

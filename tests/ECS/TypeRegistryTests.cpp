@@ -62,6 +62,7 @@ TEST_CASE("Component descriptions distinguish POD, non-POD, and tags", "[ECS][Ty
     CHECK(i1.CopyConstruct != nullptr);
     CHECK(i1.MoveConstruct != nullptr);
     CHECK(i1.RelocateConstruct != nullptr);
+    CHECK(i1.Migrate != nullptr);
     CHECK(i1.Size == sizeof(PODType));
     CHECK(i1.Align == alignof(PODType));
 
@@ -72,10 +73,11 @@ TEST_CASE("Component descriptions distinguish POD, non-POD, and tags", "[ECS][Ty
     CHECK(i2.MoveConstruct != nullptr);
     CHECK(i2.RelocateConstruct != nullptr);
     CHECK(i2.Destroy != nullptr);
-    CHECK(i2.RelocateConstruct != nullptr);
+    CHECK(i2.Migrate != nullptr);
 
     const auto tag = NGIN::ECS::DescribeComponent<TagType>();
     CHECK(tag.IsEmpty);
+    CHECK(tag.Migrate == nullptr);
     CHECK(tag.Size == sizeof(TagType));
 }
 

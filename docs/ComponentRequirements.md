@@ -57,6 +57,11 @@ world, but they are not stable serialization, networking, or save-game IDs.
 
 ## Advanced Relocation
 
+For data components, `DescribeComponent<T>()` supplies both
+`ComponentInfo::RelocateConstruct` for one value and `ComponentInfo::Migrate`
+for a row transfer followed by swap removal. Both use the same relocation
+rules. Tags have neither callback.
+
 Specializing NGIN's bitwise-relocation trait promises that a raw relocation
 creates a valid destination and abandons the source without a second
 destruction. Only make that promise for a type whose invariants you control;

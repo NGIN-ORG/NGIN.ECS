@@ -27,9 +27,17 @@ columns it needs without loading unrelated component data.
 Chunks target 64 KiB of entity, component, and version capacity. A row too
 large for that target gets a one-row chunk. The added and changed columns
 share a single allocation. Scheduled change filters can allocate extra storage
-beyond this target. Each distinct `Added<T>` or `Changed<T>` filter costs eight
-bytes per reserved row in chunks containing `T`. Systems share that storage.
-`World::Stats().EstimatedStorageBytes` includes it.
+beyond this target. Each distinct scheduled `Added<T>` or `Changed<T>` filter
+uses four bytes per row of capacity in a chunk containing `T`. Systems share
+that storage. Empty reservations defer this allocation until first use.
+A chunk that empties retains its arrays for reuse.
+
+The stage sequence stays 64-bit. Before it exceeds 32 bits, the world adds
+a second four-byte array to each tracked column and filter. This one-time
+allocation preserves old stamps and subsequent writes across the carry.
+New chunks in that world also use eight bytes per tracked row and filter.
+`World::Stats().EstimatedStorageBytes` includes both arrays and excludes
+allocator overhead and column metadata.
 
 ## Structural Changes
 
@@ -48,9 +56,10 @@ individual rows so a throwing copy can be rolled back safely.
 
 Adding or removing one component changes a single position in the sorted
 signature. NGIN.ECS first reserves a row and constructs any new component.
-It then relocates retained values, destroys any removed value, publishes the
-new location and fills the vacated row. Retained components use their
-non-throwing relocation operation, so a migration can avoid expensive copies.
+It visits each retained column once to relocate the value and its versions
+and fill the vacated row from the last row. It destroys any removed value,
+fills that column's hole and updates both entity locations. Relocation cannot
+throw.
 
 Existing change versions travel with their components. A newly added component
 gets the current added version.
@@ -91,7 +100,9 @@ schedule to another world refreshes the plans and starts fresh change baselines.
 
 Each column summarizes its latest additions and writes. Queries skip chunks
 that cannot pass a change filter, then test individual rows in the remaining
-chunks. Removing a recent row can leave a conservative summary until the next
+chunks. If every row passes, iteration skips building a row index. Filtered
+queries still use row access even when the entire chunk matches.
+Removing a recent row can leave a conservative summary until the next
 write. Parallel iteration rebuilds a list of eligible chunks in reusable storage
 on every run because occupancy can change without a new archetype.
 

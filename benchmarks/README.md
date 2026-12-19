@@ -1,10 +1,11 @@
 # NGIN.ECS Benchmarks
 
-These benchmarks answer two different questions:
+Choose a benchmark for the question you want to answer.
 
 1. **Did NGIN.ECS get faster or slower on this machine?** Run the regression
    benchmark.
-2. **How does this workload compare with EnTT?** Run the opt-in comparison.
+2. **What does a complete simulation step cost?** Run the frame benchmark.
+3. **How does this workload compare with EnTT?** Run the opt-in comparison.
 
 Do not compare numbers copied from different machines, compilers, build types,
 or background-load conditions.
@@ -37,6 +38,34 @@ the median for the normal comparison and p90 to spot noisy or unstable runs.
   one-row archetypes on eight workers and verifies every final position.
 - `ngin.spawn.batch` creates 100,000 entities with two data components and a
   tag. The measurement includes world construction and teardown.
+
+## Frame and migration benchmark
+
+Use the Release build configured above.
+
+```bash
+cmake --build build/ngin-ecs-benchmarks --target ECSFrameBenchmarks
+./build/ngin-ecs-benchmarks/benchmarks/ECSFrameBenchmarks
+```
+
+`ECSFrameBenchmarks` reports median and p90 microseconds, estimated chunk
+storage in bytes before warmup and after the final sample, and a checksum.
+Each workload has one warmup and 15 measured samples. Validation runs after
+each sample outside the timed region. The executable fails if a check fails.
+
+- `migration` adds velocity to 100,000 actors, then removes it from each.
+  Each sample times all 200,000 transitions with both archetypes reserved.
+  `migration.tracked` registers scheduled addition and change filters on
+  position before timing. Both verify the original position for every ID.
+- `frame.typical` times 12 calls to `Simulation::Step` per sample and reports
+  time per step. Gravity and integration move awake actors. Deferred commands
+  replace 128 sparks, set 1,000 health values and toggle sleep on 256 of
+  100,000 actors each frame. Change filters update display positions and
+  health bars and count newly spawned sparks. Timings include scheduling,
+  synchronization and command playback. Display extraction runs on the CPU.
+- `frame.churn` increases sleep transitions to 4,096 per frame.
+  `frame.parallel` uses the typical workload with deterministic parallel
+  execution and eight workers.
 
 ## EnTT Comparison
 
@@ -289,3 +318,44 @@ its time in callbacks will see a smaller relative benefit. The sparse,
 fragmented, batch, dense and migration workloads had at least one noisy
 process. Migration took about 9% longer in this run. Retained components
 now carry their change summaries across moves.
+
+## Migration, filter storage and frame results
+
+The table shows microseconds on the same i7-13700KF under WSL2, with GCC
+15.2.0, Release `-O3 -DNDEBUG`, NGIN.Base `3f184f0` and logical CPUs 0–23.
+The three builds used the same workloads from `Benchmarks.cpp` and
+`FrameBenchmarks.cpp`. A is the original ECS, B is the scheduled change
+tracking checkpoint and C includes compact sequences, single-pass migration
+and the filtered iteration changes. Each entry is the median of four process
+medians in A B C C B A B C A A C B order. Lower is faster.
+
+| Workload | A · f7b0e20 | B · d4853f7 | C · follow-up |
+| --- | ---: | ---: | ---: |
+| Spawn and add velocity, including teardown | 2,239 | 2,516.5 | 2,287.5 |
+| 200,000 reserved transitions | 2,427.9 | 2,807.2 | 2,645.4 |
+| Same transitions with two scheduled filters | 2,470.0 | 3,146.9 | 3,066.6 |
+| Typical serial step | 445.9 | 550.6 | 505.5 |
+| High-churn serial step | 592.7 | 709.0 | 656.4 |
+| Typical eight-worker step | 552.9 | 575.8 | 576.3 |
+| Individual spawn, including teardown | 3,922.5 | 2,631.5 | 3,058.0 |
+| Batch spawn, including teardown | 2,730.0 | 1,745.5 | 1,990.5 |
+
+All frame and migration checksums matched across builds. A lacks the
+stage-level change tracking introduced in B. These scenarios produce the
+same visible state on A, but that baseline cannot distinguish all same-tick
+writes. C recovered most of the regression in the original migration test.
+The reserved tests isolate the remaining cost of maintaining change metadata.
+Serial steps improved over B, while the parallel step was essentially flat.
+
+Standalone spawn times increased from B to C. Both spawn workloads flagged
+eight of twelve processes as noisy. A separate spawn-only probe showed more
+minor page faults with C. Disabling glibc heap trimming for the probe reversed
+the batch slowdown and reduced the individual spawn gap. The table uses
+the system allocator defaults.
+
+For the two scheduled filters, subtracting untracked storage from tracked
+storage gave 3,207,232 bytes in B and 800,800 bytes in C before the first
+migration. After both reserved archetypes had held rows, the figures were
+3,207,232 and 1,603,616 bytes. The typical frame's total estimated chunk
+storage fell from 12,956,832 to 12,145,904 bytes. These figures measure
+capacity reported by `World::Stats()` and exclude allocator and metadata costs.

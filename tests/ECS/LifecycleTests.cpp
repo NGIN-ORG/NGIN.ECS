@@ -369,3 +369,26 @@ TEST_CASE("Batch rollback destroys completed rows and partially built columns",
     world.Clear();
     CHECK(live == 1);
 }
+
+TEST_CASE("Migration fills a middle hole without duplicating component ownership",
+          "[ECS][Lifecycle]")
+{
+    using LifecycleTestTypes::BitwiseOwner;
+    NGIN::ECS::World world;
+    const auto first = world.Spawn(MoveOnly {1}, BitwiseOwner {11});
+    const auto middle = world.Spawn(MoveOnly {2}, BitwiseOwner {12});
+    const auto last = world.Spawn(MoveOnly {3}, BitwiseOwner {13});
+    world.Add(middle, Tag {});
+    CHECK(*world.Get<MoveOnly>(last).Value == 3);
+    CHECK(*world.Get<BitwiseOwner>(last).Value == 13);
+    world.Add(first, Tag {});
+    REQUIRE(world.Remove<BitwiseOwner>(middle));
+    CHECK(BitwiseOwner::Alive == 2);
+    CHECK(MoveOnly::Alive == 3);
+    CHECK(*world.Get<MoveOnly>(middle).Value == 2);
+    CHECK(*world.Get<MoveOnly>(first).Value == 1);
+    CHECK(*world.Get<BitwiseOwner>(first).Value == 11);
+    world.Clear();
+    CHECK(BitwiseOwner::Alive == 0);
+    CHECK(MoveOnly::Alive == 0);
+}

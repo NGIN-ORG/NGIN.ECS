@@ -2,6 +2,12 @@ cmake_minimum_required(VERSION 3.20)
 project(NGINECSBenchmarks LANGUAGES CXX)
 
 if(NGIN_ECS_BUILD_BENCHMARKS)
+  add_executable(ECSFrameBenchmarks FrameBenchmarks.cpp)
+  target_link_libraries(ECSFrameBenchmarks PRIVATE NGIN::ECS)
+  target_compile_features(ECSFrameBenchmarks PRIVATE cxx_std_23)
+  ngin_ecs_enable_warnings(ECSFrameBenchmarks)
+  set_target_properties(ECSFrameBenchmarks PROPERTIES CXX_EXTENSIONS OFF)
+
   add_executable(ECSBenchmarks Benchmarks.cpp)
   target_link_libraries(ECSBenchmarks PRIVATE NGIN::ECS)
   target_compile_features(ECSBenchmarks PRIVATE cxx_std_23)

@@ -209,7 +209,7 @@ namespace NGIN::ECS
             }
 
             slot->ChunkPtr->DestroyRow(slot->RowIndex);
-            RemoveSourceRow(*slot);
+            FinishRemoval(*slot, slot->ChunkPtr->FillVacatedRow(slot->RowIndex));
             m_entities.Destroy(entityId);
             *slot = {};
         }
@@ -368,7 +368,7 @@ namespace NGIN::ECS
                 destination.ChunkPtr->DiscardLastRow();
                 throw;
             }
-            FinishTransition(*slot, destination, transition->ChangedColumn, kInvalidIndex);
+            FinishTransition<true>(*slot, destination, transition->ChangedColumn);
         }
 
         template<typename T>
@@ -384,7 +384,7 @@ namespace NGIN::ECS
             }
 
             const auto destination = transition->Destination->BeginRow(entityId);
-            FinishTransition(*slot, destination, kInvalidIndex, transition->ChangedColumn);
+            FinishTransition<false>(*slot, destination, transition->ChangedColumn);
             return true;
         }
 
@@ -472,13 +472,13 @@ namespace NGIN::ECS
         };
         static_assert(kDefaultChunkBytes / sizeof(EntityId) <= detail::kEntityIndexMask);
 
-        void RemoveSourceRow(EntitySlot source)
+        void FinishRemoval(EntitySlot source, EntityId moved) noexcept
         {
-            source.ChunkPtr->Owner()->RemoveVacatedRow(
-                *source.ChunkPtr, source.RowIndex,
-                [&](EntityId moved, NGIN::UIntSize row) {
-                    m_slots[GetEntityIndex(moved)].RowIndex = static_cast<NGIN::UInt32>(row);
-                });
+            if (moved)
+            {
+                m_slots[GetEntityIndex(moved)].RowIndex = source.RowIndex;
+            }
+            source.ChunkPtr->Owner()->AfterRemoval(*source.ChunkPtr);
         }
 
         template<typename T>
@@ -744,6 +744,7 @@ namespace NGIN::ECS
             m_archetypes.EmplaceBack(NGIN::Memory::MakeScoped<Archetype>(signature, std::move(components)));
             try
             {
+                m_archetypes[archetypeIndex]->m_wideSequences = m_wideSequences;
                 for (const auto& filter : m_filters)
                 {
                     m_archetypes[archetypeIndex]->TrackFilter(filter);
@@ -863,18 +864,25 @@ namespace NGIN::ECS
             return result;
         }
 
-        void FinishTransition(
-            EntitySlot& slot,
-            ArchetypeRowAddress destination,
-            NGIN::UIntSize addedColumn,
-            NGIN::UIntSize removedColumn)
+        template<bool Adding>
+        void FinishTransition(EntitySlot& slot, ArchetypeRowAddress destination,
+                              NGIN::UIntSize changedColumn) noexcept
         {
             const auto source = slot;
-            source.ChunkPtr->RelocateRowTo(source.RowIndex, *destination.ChunkPtr,
-                                          destination.RowIndex, addedColumn, removedColumn);
+            const auto moved = source.ChunkPtr->RelocateRowTo<Adding>(
+                source.RowIndex, *destination.ChunkPtr, destination.RowIndex, changedColumn);
             slot.ChunkPtr = destination.ChunkPtr;
             slot.RowIndex = static_cast<NGIN::UInt32>(destination.RowIndex);
-            RemoveSourceRow(source);
+            FinishRemoval(source, moved);
+        }
+
+        void WidenSequences()
+        {
+            for (auto& archetype : m_archetypes)
+            {
+                archetype->WidenSequences();
+            }
+            m_wideSequences = true;
         }
 
         void TrackFilter(detail::TrackedFilter filter)
@@ -988,6 +996,7 @@ namespace NGIN::ECS
         NGIN::UInt64                                                 m_schemaGeneration {1};
         NGIN::UIntSize                                               m_iterationDepth {0};
         std::atomic<NGIN::UIntSize>                                  m_parallelIterationDepth {0};
+        bool                                                         m_wideSequences {false};
         bool                                                         m_parallelQueries {false};
         bool                                                         m_commandApplication {false};
 

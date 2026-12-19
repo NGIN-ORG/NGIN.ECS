@@ -7,6 +7,7 @@
 #include <NGIN/ECS/Query.hpp>
 #include <NGIN/ECS/Commands.hpp>
 
+#include <initializer_list>
 #include <stdexcept>
 
 namespace
@@ -344,4 +345,37 @@ TEST_CASE("Parallel plans skip empty and unchanged chunks and survive changes in
     run();
     CHECK(query.LastRunStats().ChunksVisited == 0);
     CHECK(query.LastRunStats().RowsVisited == 0);
+}
+
+TEST_CASE("Filtered chunks preserve order and span restrictions across dense and sparse matches",
+          "[ECS][Query][Chunk]")
+{
+    using namespace NGIN::ECS;
+    World world;
+    const auto ids = world.SpawnBatch(5, Transform {});
+    world.AdvanceChangeVersion();
+    Query<Write<Transform>, Changed<Transform>> query {world};
+    for (const auto i : {0U, 1U, 3U})
+    {
+        world.MarkChanged<Transform>(ids[i]);
+    }
+    const auto check = [&](std::initializer_list<NGIN::UIntSize> expected) {
+        NGIN::UIntSize visited = 0;
+        query.ForEachChunk([&](const auto& chunk) {
+            REQUIRE(chunk.Count() == expected.size());
+            CHECK_THROWS_AS(chunk.Entities(), std::logic_error);
+            CHECK_THROWS_AS(chunk.template ReadSpan<Transform>(), std::logic_error);
+            CHECK_THROWS_AS(chunk.template WriteSpan<Transform>(), std::logic_error);
+            for (const auto index : expected)
+            {
+                CHECK(chunk.EntityAt(visited++) == ids[index]);
+            }
+        });
+        CHECK(visited == expected.size());
+        CHECK(query.LastRunStats().RowsVisited == visited);
+    };
+    check({0, 1, 3});
+    world.MarkChanged<Transform>(ids[2]);
+    world.MarkChanged<Transform>(ids[4]);
+    check({0, 1, 2, 3, 4});
 }

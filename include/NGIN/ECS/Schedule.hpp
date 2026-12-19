@@ -1554,6 +1554,15 @@ namespace NGIN::ECS
             World& Target;
             detail::ChangeBaseline Baseline {Target.CurrentChangeVersion(), Target.m_writeSequence};
 
+            explicit StageClock(World& world)
+                : Target(world)
+            {
+                if (Baseline.Sequence == (std::numeric_limits<NGIN::UInt32>::max)()) [[unlikely]]
+                {
+                    world.WidenSequences();
+                }
+            }
+
             void Finish() noexcept
             {
                 if (Target.m_writeSequence == Baseline.Sequence)

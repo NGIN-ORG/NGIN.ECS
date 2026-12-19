@@ -5,9 +5,12 @@
 
 #include <NGIN/ECS/Schedule.hpp>
 
+#include "TestAccess.hpp"
+
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -641,4 +644,85 @@ TEST_CASE("Parallel Each filters and direct queries preserve separate change clo
     CHECK(world.Get<B>(ids[1]).Value == 1);
     CHECK(world.Get<B>(ids[9999]).Value == 2);
     CHECK_FALSE(Query<Changed<A>> {world}.Any());
+}
+
+TEST_CASE("Only occupied chunks allocate compact shared filter storage", "[ECS][Schedule][Storage]")
+{
+    using namespace NGIN::ECS;
+    constexpr auto capacity = kDefaultChunkBytes / (sizeof(EntityId) + sizeof(A) + 2 * sizeof(NGIN::UInt64));
+    constexpr auto columnBytes = capacity * sizeof(NGIN::UInt32);
+    World world;
+    Schedule schedule;
+    SerialExecutor executor;
+    world.ReserveArchetype<A>(capacity * 8);
+    const auto reserved = world.Stats().EstimatedStorageBytes;
+    NGIN::UIntSize added = 0;
+    (void)schedule.System("Observe", [&](Query<Added<A>>& additions, Query<Changed<A>>& changes) {
+        added = additions.Count();
+        CHECK_FALSE(changes.Any());
+    });
+    (void)schedule.System("Same filter", [](Query<Changed<A>>& changes) {
+        CHECK_FALSE(changes.Any());
+    });
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    CHECK(world.Stats().EstimatedStorageBytes == reserved);
+    (void)world.Spawn(A {});
+    CHECK(world.Stats().EstimatedStorageBytes == reserved + 2 * columnBytes);
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    CHECK(added == 1);
+    (void)world.SpawnBatch(capacity, A {});
+    (void)schedule.Run(world, executor, AdvanceContext(world));
+    CHECK(added == capacity);
+    CHECK(world.Stats().EstimatedStorageBytes == reserved + 4 * columnBytes);
+}
+
+TEST_CASE("Stage sequences widen without losing changes or resurrecting old rows",
+          "[ECS][Schedule][ChangeDetection]")
+{
+    using namespace NGIN::ECS;
+    World world;
+    SerialExecutor executor;
+    Schedule schedule;
+    const auto ids = world.SpawnBatch(4, A {});
+    NGIN::UIntSize added = 0;
+    std::set<EntityId> seen;
+    (void)schedule.System("Observe", [&](Query<Added<A>>& additions, Query<Changed<A>>& changes) {
+        added = additions.Count();
+        seen.clear();
+        changes.ForEach([&](auto row) { seen.insert(row.Entity()); });
+    });
+    const auto context = AdvanceContext(world);
+    (void)schedule.Run(world, executor, context);
+    REQUIRE(added == 4);
+    world.MarkChanged<A>(ids[0]);
+    (void)schedule.Run(world, executor, context);
+    REQUIRE(seen == std::set<EntityId> {ids[0]});
+    detail::WorldTestAccess::SetSequence(world, (std::numeric_limits<NGIN::UInt32>::max)());
+    world.MarkChanged<A>(ids[1]);
+    (void)schedule.Run(world, executor, context);
+    CHECK(seen == std::set<EntityId> {ids[1]});
+    CHECK(added == 0);
+
+    // Low word zero must be distinct from the initial "never changed" stamp.
+    world.MarkChanged<A>(ids[3]);
+    world.Add(ids[0], Tag {}); // moves the last row into the hole
+    world.Add(ids[3], Tag {});
+    const auto fresh = world.Spawn(A {}, Tag {});
+    (void)schedule.Run(world, executor, context);
+    CHECK(seen == std::set<EntityId> {ids[3]});
+    CHECK(added == 1);
+    world.Set(fresh, A {7});
+    REQUIRE(world.Remove<Tag>(fresh));
+    (void)schedule.Run(world, executor, context);
+    CHECK(seen == std::set<EntityId> {fresh});
+    CHECK(added == 0);
+    (void)schedule.Run(world, executor, context);
+    CHECK(seen.empty());
+    world.Clear();
+    (void)world.SpawnBatch(5000, A {});
+    Query<Write<A>> all {world};
+    all.ForEachChunk([](const auto& chunk) { (void)chunk.template WriteSpan<A>(); });
+    (void)schedule.Run(world, executor, context);
+    CHECK(added == 5000);
+    CHECK(seen.size() == 5000);
 }

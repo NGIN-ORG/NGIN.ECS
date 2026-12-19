@@ -614,9 +614,13 @@ namespace NGIN::ECS
             return m_rows ? (*m_rows)[logicalIndex] : logicalIndex;
         }
 
+        static constexpr bool HasRowFilters =
+            ((detail::IsChangedForV<typename Terms::Type, Terms> ||
+              detail::IsAddedForV<typename Terms::Type, Terms>) || ...);
+
         void RequireDenseSpans() const
         {
-            if (m_rows)
+            if constexpr (HasRowFilters)
             {
                 throw std::logic_error(
                     "Typed chunk spans require a dense query without Added or Changed row filters.");
@@ -775,13 +779,12 @@ namespace NGIN::ECS
                 if constexpr (HasRowFilters)
                 {
                     thread_local NGIN::Containers::Vector<NGIN::UIntSize> scratch;
-                    CollectRows(*task.ChunkPtr, match.TermColumns, scratch);
-                    task.Rows = scratch.Size();
+                    rows = CollectRows(*task.ChunkPtr, match.TermColumns, scratch);
+                    task.Rows = rows ? rows->Size() : task.ChunkPtr->Count();
                     if (!task.Rows)
                     {
                         return;
                     }
-                    rows = &scratch;
                 }
                 ChunkView<Terms...> view {
                     match.ArchetypePtr, task.ChunkPtr, rows,
@@ -823,9 +826,7 @@ namespace NGIN::ECS
         }
 
     private:
-        static constexpr bool HasRowFilters =
-            ((detail::IsChangedForV<typename Terms::Type, Terms> ||
-              detail::IsAddedForV<typename Terms::Type, Terms>) || ...);
+        static constexpr bool HasRowFilters = ChunkView<Terms...>::HasRowFilters;
 
         template<bool StopAtFirst>
         [[nodiscard]] NGIN::UIntSize CountMatches()
@@ -896,12 +897,11 @@ namespace NGIN::ECS
                         {
                             continue;
                         }
-                        CollectRows(*chunk, match.TermColumns, m_rowScratch);
-                        if (m_rowScratch.Size() == 0)
+                        rows = CollectRows(*chunk, match.TermColumns, m_rowScratch);
+                        if (rows && rows->Size() == 0)
                         {
                             continue;
                         }
-                        rows = &m_rowScratch;
                     }
                     ChunkView<Terms...> view {
                         archetype,
@@ -1047,17 +1047,34 @@ namespace NGIN::ECS
             return PassesFiltersImpl<false>(chunk, row, columns, std::index_sequence_for<Terms...> {});
         }
 
-        void CollectRows(const Chunk& chunk, const Columns& columns,
-                         NGIN::Containers::Vector<NGIN::UIntSize>& rows) const
+        // A null index list means every row passed. Delay materializing
+        // indices until the first miss, common after a full-column write.
+        [[nodiscard]] const NGIN::Containers::Vector<NGIN::UIntSize>* CollectRows(
+            const Chunk& chunk, const Columns& columns,
+            NGIN::Containers::Vector<NGIN::UIntSize>& rows) const
         {
+            NGIN::UIntSize firstMiss = 0;
+            while (firstMiss < chunk.Count() && PassesFilters(chunk, firstMiss, columns))
+            {
+                ++firstMiss;
+            }
+            if (firstMiss == chunk.Count())
+            {
+                return nullptr;
+            }
             rows.Clear();
-            for (NGIN::UIntSize row = 0; row < chunk.Count(); ++row)
+            for (NGIN::UIntSize row = 0; row < firstMiss; ++row)
+            {
+                rows.EmplaceBack(row);
+            }
+            for (auto row = firstMiss + 1; row < chunk.Count(); ++row)
             {
                 if (PassesFilters(chunk, row, columns))
                 {
                     rows.EmplaceBack(row);
                 }
             }
+            return &rows;
         }
 
         World&                                   m_world;
