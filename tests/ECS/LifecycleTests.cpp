@@ -314,3 +314,58 @@ TEST_CASE("Payload construction prefers safe copy over throwing move",
     commands.Flush(world);
     CHECK(ThrowingMoveSafeCopy::Moves == 0);
 }
+
+TEST_CASE("Migrations relocate retained values without calling a throwing copy",
+          "[ECS][Lifecycle]")
+{
+    using namespace NGIN::ECS;
+    World world;
+    const auto entity = world.Spawn(ThrowingCopy {11}, MoveOnly {12});
+    const auto other = world.Spawn(MoveOnly {13}, ThrowingCopy {14});
+    ThrowingCopy::Throw = true;
+    CHECK_NOTHROW(world.Add(entity, Tag {}));
+    CHECK(world.Remove<Tag>(entity));
+    ThrowingCopy::Throw = false;
+    CHECK(world.Get<ThrowingCopy>(entity).Value == 11);
+    CHECK(*world.Get<MoveOnly>(other).Value == 13);
+    CHECK(world.Remove<MoveOnly>(entity));
+    CHECK(MoveOnly::Alive == 1);
+    world.Clear();
+    CHECK(MoveOnly::Alive == 0);
+}
+
+TEST_CASE("Batch rollback destroys completed rows and partially built columns",
+          "[ECS][Lifecycle]")
+{
+    struct Tracked
+    {
+        int* live;
+        int* copies;
+        explicit Tracked(int& count, int& attempts) : live(&count), copies(&attempts) { ++*live; }
+        Tracked(const Tracked& other) : live(other.live), copies(other.copies)
+        {
+            if (++*copies == 4)
+            {
+                throw std::runtime_error("copy failed");
+            }
+            ++*live;
+        }
+        Tracked(Tracked&& other) noexcept : live(other.live), copies(other.copies) { ++*live; }
+        ~Tracked() { --*live; }
+    };
+    int live = 0;
+    int copies = 0;
+    const Tracked prototype {live, copies};
+    NGIN::ECS::World world;
+    const auto original = world.Spawn(Tag {});
+    CHECK_THROWS_AS((void)world.SpawnBatch(8, std::string {"name"}, prototype, Tag {}),
+                    std::runtime_error);
+    CHECK(live == 1);
+    CHECK(world.AliveCount() == 1);
+    CHECK(world.IsAlive(original));
+    const auto retry = world.SpawnBatch(8, std::string {"retry"}, prototype, Tag {});
+    CHECK(world.Get<std::string>(retry[3]) == "retry");
+    CHECK(live == 9);
+    world.Clear();
+    CHECK(live == 1);
+}

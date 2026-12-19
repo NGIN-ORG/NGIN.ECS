@@ -205,3 +205,54 @@ for variant in baseline optimized optimized baseline; do
     > "build/ecs-comparison-results/$run-$variant.txt"
 done
 ```
+
+## Compact entity slots and typed spawn
+
+On an Intel Core i7-13700KF under WSL2 (Linux 6.18.58.1), GCC 15.2.0
+reported a reduction from 48 to 16 bytes for each `World::EntitySlot`.
+At 262,144 occupied slots this saves 8 MiB of index data. This figure excludes
+spare capacity and the allocator. `World::Stats()` measures chunk capacity
+separately.
+
+The baseline was NGIN.ECS `9f8c847921e05fa4df8d30a4063666f79d403e6e`.
+Both builds used NGIN.Base `3f184f00d21764578b420a3f51caf4a1d103b87e`,
+the pinned EnTT revision above and Release `-O3 -DNDEBUG`. The table shows
+nanoseconds per logical operation at 262,144 entities. Lower is faster.
+
+| Workload | Before | After | EnTT | EnTT owning group |
+| --- | ---: | ---: | ---: | ---: |
+| Create with two components | 51.854 | 28.476 | 14.597 | — |
+| Destroy with two components | 13.278 | 8.637 | 15.990 | — |
+| Read two components by handle | 4.037 | 2.813 | 2.504 | — |
+| Add or remove Velocity | 18.831 | 12.188 | 4.897 | — |
+| Fragmented movement | 0.894 | 0.860 | 2.211 | — |
+| Seven-system update | 1.286 | 1.219 | 2.052 | — |
+| Rare conjunction | 0.461 | 0.451 | 52.677 | 0.620 |
+| Exclude a 95% majority | 0.604 | 0.595 | 27.417 | 2.502 |
+| Overlapping queries | 0.782 | 0.777 | 5.418 | — |
+| Wide iteration | 7.036 | 5.450 | 14.325 | 1.954 |
+| Wide destruction | 43.731 | 37.265 | 90.138 | — |
+
+The native 100,000-entity batch spawn workload fell from 6.273 to 2.369 ms
+and the deferred command workload from 8.865 to 6.183 ms. These timings
+include world construction and teardown. Native chunk writes rose from
+56 to 57.5 microseconds and parallel compute from 13.016 to 13.296 ms.
+The comparison harness flagged every mixed update run and all four baseline
+lookup runs as noisy. Treat small differences cautiously.
+
+To repeat, use the two build trees described above with the baseline revision
+in this section. Enable both benchmark options in both builds. Run each suite
+in order A B B A B A A B, with A as baseline and B as the modified build.
+The comparison ran on logical CPU 22 with the default three populations.
+The native suite used all 24 logical CPUs and its built-in single warmup.
+Both suites took 15 samples per process.
+
+```bash
+taskset -c 22 "$build/benchmarks/ECSComparisonBenchmarks" --warmup 2 --iterations 15
+taskset -c 0-23 "$build/benchmarks/ECSBenchmarks"
+```
+
+Each result is the median of four process medians. EnTT timings come from
+the same processes as the modified ECS. All comparison checksums matched
+across libraries and builds. Some checksums only count entities, so the
+lifecycle and change detection tests also verify values and versions.

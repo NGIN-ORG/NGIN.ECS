@@ -269,3 +269,41 @@ TEST_CASE("Cached query plans refresh when a new archetype appears",
     query.ForEach([&](auto) { ++count; });
     CHECK(count == 2U);
 }
+
+TEST_CASE("Count and Any honor filters, versions, reservations and plan refresh",
+          "[ECS][Query][Count]")
+{
+    using namespace NGIN::ECS;
+    World world;
+    Query<Write<Transform>, Without<Disabled>> active {world};
+    world.ReserveArchetype<Transform>(10'000);
+    CHECK_FALSE(active.Any());
+    CHECK(active.Count() == 0);
+    const auto entities = world.SpawnBatch(4096, Transform {});
+    (void)world.Spawn(Transform {}, Disabled {});
+    const auto extra = world.Spawn(Transform {}, PlayerTag {});
+    world.AdvanceChangeVersion();
+    Query<Changed<Transform>, Without<Disabled>> changed {world};
+    Query<Added<Velocity>, Changed<Transform>> both {world};
+    CHECK(active.Any());
+    CHECK(active.LastRunStats().RowsVisited == 1);
+    CHECK(active.Count() == 4097);
+    CHECK(active.LastRunStats().RowsVisited == 4097);
+    CHECK_FALSE(changed.Any());
+    CHECK_FALSE(both.Any());
+
+    world.Set(entities[4095], Transform {1, 2, 3});
+    world.Set(extra, world.Get<Transform>(extra));
+    world.Add(extra, Velocity {});
+    CHECK(changed.Any());
+    CHECK(changed.Count() == 2);
+    CHECK(both.Count() == 1);
+    CHECK(world.Remove<Velocity>(extra));
+    CHECK_FALSE(both.Any());
+    CHECK(changed.Count() == 2);
+    world.Clear();
+    CHECK_FALSE(active.Any());
+    CHECK(changed.Count() == 0);
+    (void)world.Spawn(Transform {});
+    CHECK(active.Count() == 1);
+}

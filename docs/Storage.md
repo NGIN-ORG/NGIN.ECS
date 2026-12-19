@@ -29,11 +29,19 @@ large for that target gets a one-row chunk.
 
 ## Structural Changes
 
-Adding or removing a component moves an entity between archetypes. NGIN.ECS:
+Each entity slot stores a generation, a row number and a chunk pointer. The
+chunk owns its index and points to its archetype. Moving a chunk within the
+archetype only changes that index. The chunk's storage stays in place.
 
-1. constructs the complete destination row;
-2. publishes the new location; and
-3. removes the old row.
+Spawn maps each argument to its sorted column once per component pack.
+Each world caches the last resolved layout and each archetype caches its last
+add or remove transition. Clearing the world discards those references.
+
+Adding or removing one component changes a single position in the sorted
+signature. NGIN.ECS first reserves a row and constructs any new component.
+It then relocates retained values, destroys any removed value, publishes the
+new location and fills the vacated row. Retained components use their
+non-throwing relocation operation, so a migration can avoid expensive copies.
 
 Existing change versions travel with their components. A newly added component
 gets the current added version.
@@ -52,8 +60,8 @@ world.ReserveArchetype<Position, Velocity>(250'000);
 Reserved chunks stay allocated after despawn so the next population can reuse
 them. `World::Clear` releases all archetypes and reservations.
 
-If destination construction throws, completed destination columns are rolled
-back and the source row remains valid. The [component requirements](ComponentRequirements.md)
+If construction of the new component throws, the destination row is
+discarded before any retained values move. The [component requirements](ComponentRequirements.md)
 make relocation itself non-throwing.
 
 ## What Invalidates References?

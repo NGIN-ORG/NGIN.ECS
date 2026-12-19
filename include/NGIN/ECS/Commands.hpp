@@ -91,16 +91,16 @@ namespace NGIN::ECS
             StoreOperation<DespawnOperation>(MakeTarget(entity));
         }
 
-        template<typename T, typename U>
+        template<typename T = void, typename U>
         void Add(EntityId entity, U&& value)
         {
-            StoreAdd<T>(MakeTarget(entity), std::forward<U>(value));
+            StoreAdd<detail::ComponentFor<T, U>>(MakeTarget(entity), std::forward<U>(value));
         }
 
-        template<typename T, typename U>
+        template<typename T = void, typename U>
         void Add(DeferredEntity entity, U&& value)
         {
-            StoreAdd<T>(MakeTarget(entity), std::forward<U>(value));
+            StoreAdd<detail::ComponentFor<T, U>>(MakeTarget(entity), std::forward<U>(value));
         }
 
         template<typename T>
@@ -115,16 +115,16 @@ namespace NGIN::ECS
             StoreOperation<RemoveOperation<T>>(MakeTarget(entity));
         }
 
-        template<typename T, typename U>
+        template<typename T = void, typename U>
         void Set(EntityId entity, U&& value)
         {
-            StoreSet<T>(MakeTarget(entity), std::forward<U>(value));
+            StoreSet<detail::ComponentFor<T, U>>(MakeTarget(entity), std::forward<U>(value));
         }
 
-        template<typename T, typename U>
+        template<typename T = void, typename U>
         void Set(DeferredEntity entity, U&& value)
         {
-            StoreSet<T>(MakeTarget(entity), std::forward<U>(value));
+            StoreSet<detail::ComponentFor<T, U>>(MakeTarget(entity), std::forward<U>(value));
         }
 
         void Clear() noexcept
@@ -243,16 +243,11 @@ namespace NGIN::ECS
             EntityTarget Entity {};
         };
 
-        template<typename T, typename U>
+        template<typename T>
         struct AddOperation
         {
-            AddOperation(EntityTarget entity, U&& value)
-                : Entity(entity), Value(std::forward<U>(value))
-            {
-            }
-
             EntityTarget Entity {};
-            U            Value;
+            T            Value;
         };
 
         template<typename T>
@@ -266,16 +261,11 @@ namespace NGIN::ECS
             EntityTarget Entity {};
         };
 
-        template<typename T, typename U>
+        template<typename T>
         struct SetOperation
         {
-            SetOperation(EntityTarget entity, U&& value)
-                : Entity(entity), Value(std::forward<U>(value))
-            {
-            }
-
             EntityTarget Entity {};
-            U            Value;
+            T            Value;
         };
 
         template<typename Operation>
@@ -297,14 +287,7 @@ namespace NGIN::ECS
 
             void* payload = m_arena.allocate(sizeof(Operation), alignof(Operation));
 
-            try
-            {
-                ::new (payload) Operation(std::forward<Args>(args)...);
-            }
-            catch (...)
-            {
-                throw;
-            }
+            ::new (payload) Operation(std::forward<Args>(args)...);
 
             Record record {
                 .Payload = payload,
@@ -329,7 +312,7 @@ namespace NGIN::ECS
             using Value = std::decay_t<U>;
             static_assert(std::is_same_v<std::remove_cvref_t<T>, Value>,
                           "Commands::Add requires the value type to match the component type.");
-            StoreOperation<AddOperation<std::remove_cvref_t<T>, Value>>(
+            StoreOperation<AddOperation<Value>>(
                 entity,
                 std::forward<U>(value));
         }
@@ -340,7 +323,7 @@ namespace NGIN::ECS
             using Value = std::decay_t<U>;
             static_assert(std::is_same_v<std::remove_cvref_t<T>, Value>,
                           "Commands::Set requires the value type to match the component type.");
-            StoreOperation<SetOperation<std::remove_cvref_t<T>, Value>>(
+            StoreOperation<SetOperation<Value>>(
                 entity,
                 std::forward<U>(value));
         }
@@ -449,12 +432,12 @@ namespace NGIN::ECS
         }
     };
 
-    template<typename T, typename U>
-    struct Commands::OperationInvoker<Commands::AddOperation<T, U>>
+    template<typename T>
+    struct Commands::OperationInvoker<Commands::AddOperation<T>>
     {
         static void Apply(void* payload, World& world, Commands& commands)
         {
-            auto& operation = *static_cast<Commands::AddOperation<T, U>*>(payload);
+            auto& operation = *static_cast<Commands::AddOperation<T>*>(payload);
             world.template Add<T>(
                 commands.Resolve(operation.Entity),
                 std::move(operation.Value));
@@ -472,12 +455,12 @@ namespace NGIN::ECS
         }
     };
 
-    template<typename T, typename U>
-    struct Commands::OperationInvoker<Commands::SetOperation<T, U>>
+    template<typename T>
+    struct Commands::OperationInvoker<Commands::SetOperation<T>>
     {
         static void Apply(void* payload, World& world, Commands& commands)
         {
-            auto& operation = *static_cast<Commands::SetOperation<T, U>*>(payload);
+            auto& operation = *static_cast<Commands::SetOperation<T>*>(payload);
             world.template Set<T>(
                 commands.Resolve(operation.Entity),
                 std::move(operation.Value));

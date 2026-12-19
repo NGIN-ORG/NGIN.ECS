@@ -34,24 +34,14 @@ namespace NGIN::ECS
             return NullEntityId;
         }
 
-        const auto requiredSize = index + 1;
-        auto       targetCapacity = m_generations.Capacity();
-        if (targetCapacity < requiredSize)
+        // Reserve all three arrays before publishing an ID. Check each
+        // capacity independently so a partially failed Reserve can be retried.
+        if (index >= m_generations.Capacity() || index >= m_states.Capacity() ||
+            index >= m_freeList.Capacity())
         {
-            targetCapacity = targetCapacity == 0
-                ? 1
-                : targetCapacity + (targetCapacity >> 1) + 1;
+            const auto growth = index + (index >> 1) + 1;
+            Reserve(growth > detail::kEntityIndexMask ? detail::kEntityIndexMask + 1 : growth);
         }
-        if (targetCapacity < m_states.Capacity())
-            targetCapacity = m_states.Capacity();
-        if (targetCapacity < m_freeList.Capacity())
-            targetCapacity = m_freeList.Capacity();
-        if (targetCapacity < requiredSize)
-            targetCapacity = requiredSize;
-
-        m_generations.Reserve(targetCapacity);
-        m_states.Reserve(targetCapacity);
-        m_freeList.Reserve(targetCapacity);
         m_generations.PushBack(1);
         m_states.PushBack(SlotState::Alive);
         ++m_aliveCount;

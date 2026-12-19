@@ -27,12 +27,14 @@ Never flush it from inside the query callback.
 
 ```cpp
 commands.Despawn(entity);
-commands.Add<Shield>(entity, Shield {50});
-commands.Set<Position>(entity, Position {4.0f, 2.0f});
+commands.Add(entity, Shield {50});
+commands.Set(entity, Position {4.0f, 2.0f});
 commands.Remove<Velocity>(entity);
 ```
 
-Operations are applied in recording order.
+Operations are applied in recording order. `Add` and `Set` infer the component
+type from the value for both live and deferred entities. A named value is
+copied into the buffer. Pass a temporary or move the value to transfer ownership.
 
 ## Spawn And Keep Working With The New Entity
 
@@ -45,7 +47,7 @@ const DeferredEntity spark = commands.Spawn(
     Lifetime {0.5f});
 
 commands.Add<Color>(spark, Color::Gold);
-commands.Set<Lifetime>(spark, Lifetime {1.0f});
+commands.Set(spark, Lifetime {1.0f});
 ```
 
 The token belongs to that one command buffer. Do not store it, move it to a

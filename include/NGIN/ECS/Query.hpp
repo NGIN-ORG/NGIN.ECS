@@ -535,8 +535,7 @@ namespace NGIN::ECS
             if constexpr (detail::HasWriteV<Component, Terms...>)
             {
                 m_chunk->SetChangedTick(columnIndex, physicalRow, m_markTick);
-                return *static_cast<Component*>(
-                    m_chunk->ComponentPtr(columnIndex, physicalRow));
+                return *m_chunk->ComponentAt<Component>(columnIndex, physicalRow);
             }
             else
             {
@@ -546,8 +545,7 @@ namespace NGIN::ECS
                 }
                 else
                 {
-                    return *static_cast<const Component*>(
-                        m_chunk->ComponentPtr(columnIndex, physicalRow));
+                    return *m_chunk->ComponentAt<const Component>(columnIndex, physicalRow);
                 }
             }
         }
@@ -571,8 +569,7 @@ namespace NGIN::ECS
             }
             else
             {
-                return static_cast<const Component*>(
-                    m_chunk->ComponentPtr(columnIndex, PhysicalRow(logicalIndex)));
+                return m_chunk->ComponentAt<const Component>(columnIndex, PhysicalRow(logicalIndex));
             }
         }
 
@@ -684,6 +681,16 @@ namespace NGIN::ECS
             return m_lastRunStats;
         }
 
+        [[nodiscard]] NGIN::UIntSize Count()
+        {
+            return CountMatches<false>();
+        }
+
+        [[nodiscard]] bool Any()
+        {
+            return CountMatches<true>() != 0;
+        }
+
         template<typename F>
         void ForEachChunk(F&& function)
         {
@@ -692,56 +699,7 @@ namespace NGIN::ECS
             m_lastRunStats = {
                 .MatchedArchetypes = m_plan->Matches.Size(),
             };
-            for (NGIN::UIntSize archetypeIndex = 0;
-                 archetypeIndex < m_plan->Matches.Size();
-                 ++archetypeIndex)
-            {
-                const auto& match = m_plan->Matches[archetypeIndex];
-                auto* archetype = match.ArchetypePtr;
-
-                for (NGIN::UIntSize chunkIndex = 0;
-                     chunkIndex < archetype->ChunkCount();
-                     ++chunkIndex)
-                {
-                    auto* chunk = archetype->GetChunk(chunkIndex);
-                    if (!chunk || chunk->Count() == 0)
-                    {
-                        continue;
-                    }
-
-                    const NGIN::Containers::Vector<NGIN::UIntSize>* rows = nullptr;
-                    if constexpr (
-                        ((detail::IsChangedForV<typename Terms::Type, Terms> ||
-                          detail::IsAddedForV<typename Terms::Type, Terms>) || ...))
-                    {
-                        m_rowScratch.Clear();
-                        for (NGIN::UIntSize row = 0; row < chunk->Count(); ++row)
-                        {
-                            if (PassesFilters(*chunk, row, match.TermColumns))
-                            {
-                                m_rowScratch.EmplaceBack(row);
-                            }
-                        }
-
-                        if (m_rowScratch.Size() == 0)
-                        {
-                            continue;
-                        }
-                        rows = &m_rowScratch;
-                    }
-
-                    ChunkView<Terms...> view {
-                        archetype,
-                        chunk,
-                        rows,
-                        m_world.CurrentChangeVersion(),
-                        match.TermColumns,
-                    };
-                    function(view);
-                    ++m_lastRunStats.ChunksVisited;
-                    m_lastRunStats.RowsVisited += view.Count();
-                }
-            }
+            ForEachChunkWithoutScope(std::forward<F>(function));
         }
 
         template<typename F>
@@ -818,9 +776,7 @@ namespace NGIN::ECS
 
                 NGIN::Containers::Vector<NGIN::UIntSize> rowScratch;
                 const NGIN::Containers::Vector<NGIN::UIntSize>* rows = nullptr;
-                if constexpr (
-                    ((detail::IsChangedForV<typename Terms::Type, Terms> ||
-                      detail::IsAddedForV<typename Terms::Type, Terms>) || ...))
+                if constexpr (HasRowFilters)
                 {
                     rowScratch.Reserve(chunk->Count());
                     for (NGIN::UIntSize row = 0; row < chunk->Count(); ++row)
@@ -877,6 +833,53 @@ namespace NGIN::ECS
         }
 
     private:
+        static constexpr bool HasRowFilters =
+            ((detail::IsChangedForV<typename Terms::Type, Terms> ||
+              detail::IsAddedForV<typename Terms::Type, Terms>) || ...);
+
+        template<bool StopAtFirst>
+        [[nodiscard]] NGIN::UIntSize CountMatches()
+        {
+            IterationScope iterationScope {m_world};
+            RefreshPlan();
+            m_lastRunStats = {.MatchedArchetypes = m_plan->Matches.Size()};
+            for (const auto& match : m_plan->Matches)
+            {
+                const auto& archetype = *match.ArchetypePtr;
+                for (NGIN::UIntSize index = 0; index < archetype.ChunkCount(); ++index)
+                {
+                    const auto& chunk = *archetype.GetChunk(index);
+                    auto count = chunk.Count();
+                    if constexpr (HasRowFilters)
+                    {
+                        count = 0;
+                        for (NGIN::UIntSize row = 0; row < chunk.Count(); ++row)
+                        {
+                            if (PassesFilters(chunk, row, match.TermColumns))
+                            {
+                                ++count;
+                                if constexpr (StopAtFirst)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (count != 0)
+                    {
+                        ++m_lastRunStats.ChunksVisited;
+                        if constexpr (StopAtFirst)
+                        {
+                            m_lastRunStats.RowsVisited = 1;
+                            return 1;
+                        }
+                        m_lastRunStats.RowsVisited += count;
+                    }
+                }
+            }
+            return m_lastRunStats.RowsVisited;
+        }
+
         template<typename F>
         void ForEachChunkWithoutScope(F&& function)
         {
@@ -893,9 +896,7 @@ namespace NGIN::ECS
                         continue;
                     }
                     const NGIN::Containers::Vector<NGIN::UIntSize>* rows = nullptr;
-                    if constexpr (
-                        ((detail::IsChangedForV<typename Terms::Type, Terms> ||
-                          detail::IsAddedForV<typename Terms::Type, Terms>) || ...))
+                    if constexpr (HasRowFilters)
                     {
                         m_rowScratch.Clear();
                         for (NGIN::UIntSize row = 0; row < chunk->Count(); ++row)

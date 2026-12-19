@@ -13,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace NGIN::ECS
@@ -74,6 +75,10 @@ namespace NGIN::ECS
 
         [[nodiscard]] static ArchetypeSignature FromUnordered(NGIN::Containers::Vector<TypeId> values)
         {
+            if (values.Size() < 2)
+            {
+                return FromOrdered(std::move(values));
+            }
             std::sort(values.begin(), values.end());
             auto last    = std::unique(values.begin(), values.end());
             auto newSize = static_cast<NGIN::UIntSize>(last - values.begin());
@@ -105,16 +110,12 @@ namespace NGIN::ECS
         }
     };
 
-    struct ComponentPayload
-    {
-        TypeId           id {0};
-        const void*      Data {nullptr};
-        bool             MoveConstruct {false};
-    };
+    class Archetype;
+    class Chunk;
 
     struct ArchetypeRowAddress
     {
-        NGIN::UIntSize ChunkIndex {kInvalidIndex};
+        Chunk*         ChunkPtr {nullptr};
         NGIN::UIntSize RowIndex {kInvalidIndex};
     };
 
@@ -146,6 +147,7 @@ namespace NGIN::ECS
                 {
                     Column column {};
                     column.Info = components[columnIndex];
+                    m_needsDestruction |= !column.Info.IsPOD && !column.Info.IsEmpty;
                     try
                     {
                         const auto tickBytes = CheckedMultiply(sizeof(NGIN::UInt64), capacity);
@@ -208,6 +210,9 @@ namespace NGIN::ECS
             ReleaseColumns();
         }
 
+        [[nodiscard]] Archetype* Owner() const noexcept { return m_owner; }
+        [[nodiscard]] NGIN::UIntSize Index() const noexcept { return m_index; }
+
         [[nodiscard]] NGIN::UIntSize Capacity() const noexcept { return m_capacity; }
         [[nodiscard]] NGIN::UIntSize Count() const noexcept { return m_count; }
         [[nodiscard]] bool HasRoom() const noexcept { return m_count < m_capacity; }
@@ -236,6 +241,27 @@ namespace NGIN::ECS
         [[nodiscard]] const ComponentInfo& ColumnInfo(NGIN::UIntSize columnIndex) const noexcept
         {
             return m_columns[columnIndex].Info;
+        }
+
+        [[nodiscard]] NGIN::UIntSize FindColumnIndex(TypeId typeId) const noexcept
+        {
+            for (NGIN::UIntSize index = 0; index < m_columns.Size(); ++index)
+            {
+                if (m_columns[index].Info.id == typeId)
+                {
+                    return index;
+                }
+            }
+            return kInvalidIndex;
+        }
+
+        // A typed lookup already knows the stride and that the column has data.
+        template<typename T>
+        [[nodiscard]] T* ComponentAt(NGIN::UIntSize columnIndex, NGIN::UIntSize row) noexcept
+        {
+            static_assert(!std::is_empty_v<T>);
+            auto* data = static_cast<std::byte*>(m_columns[columnIndex].Data);
+            return reinterpret_cast<T*>(data + row * sizeof(T));
         }
 
         [[nodiscard]] void* ComponentPtr(NGIN::UIntSize columnIndex, NGIN::UIntSize row) noexcept
@@ -310,38 +336,10 @@ namespace NGIN::ECS
             return row;
         }
 
-        void RollbackNewRow(NGIN::UIntSize row, NGIN::UIntSize constructedColumns) noexcept
+        void DiscardLastRow() noexcept
         {
-            for (NGIN::UIntSize columnIndex = 0; columnIndex < constructedColumns; ++columnIndex)
-            {
-                DestroyElement(columnIndex, row);
-            }
-            if (m_entities.Size() > 0)
-            {
-                m_entities.PopBack();
-            }
-            if (m_count > 0)
-            {
-                --m_count;
-            }
-        }
-
-        void RollbackNewRow(
-            NGIN::UIntSize row,
-            const NGIN::Containers::Vector<NGIN::UIntSize>& constructedColumns) noexcept
-        {
-            for (NGIN::UIntSize index = constructedColumns.Size(); index > 0; --index)
-            {
-                DestroyElement(constructedColumns[index - 1], row);
-            }
-            if (m_entities.Size() > 0)
-            {
-                m_entities.PopBack();
-            }
-            if (m_count > 0)
-            {
-                --m_count;
-            }
+            m_entities.PopBack();
+            --m_count;
         }
 
         void RollbackNewRowInOrder(
@@ -354,79 +352,83 @@ namespace NGIN::ECS
                 --constructedCount;
                 DestroyElement(columnOrder[constructedCount], row);
             }
-            if (m_entities.Size() > 0)
+            DiscardLastRow();
+        }
+
+        // The signatures are sorted and differ by exactly one column. The
+        // added value has already been constructed, so relocation cannot fail.
+        void RelocateRowTo(
+            NGIN::UIntSize row,
+            Chunk& destination,
+            NGIN::UIntSize destinationRow,
+            NGIN::UIntSize addedColumn,
+            NGIN::UIntSize removedColumn) noexcept
+        {
+            NGIN::UIntSize target = 0;
+            for (NGIN::UIntSize index = 0; index < m_columns.Size(); ++index)
             {
-                m_entities.PopBack();
-            }
-            if (m_count > 0)
-            {
-                --m_count;
+                if (index == removedColumn)
+                {
+                    DestroyElement(index, row);
+                    continue;
+                }
+                if (target == addedColumn)
+                {
+                    ++target;
+                }
+                auto& source = m_columns[index];
+                auto& output = destination.m_columns[target++];
+                if (!source.Info.IsEmpty)
+                {
+                    source.Info.RelocateConstruct(
+                        static_cast<std::byte*>(output.Data) + destinationRow * source.Info.Size,
+                        static_cast<std::byte*>(source.Data) + row * source.Info.Size);
+                }
+                output.AddedTicks[destinationRow] = source.AddedTicks[row];
+                output.ChangedTicks[destinationRow] = source.ChangedTicks[row];
             }
         }
 
         void DestroyRow(NGIN::UIntSize row) noexcept
         {
+            if (!m_needsDestruction)
+            {
+                return;
+            }
             for (NGIN::UIntSize columnIndex = 0; columnIndex < m_columns.Size(); ++columnIndex)
             {
                 DestroyElement(columnIndex, row);
             }
         }
 
-        struct RemoveRowResult
+        // Called only once the old row has been destroyed or relocated.
+        [[nodiscard]] EntityId FillVacatedRow(NGIN::UIntSize row) noexcept
         {
-            bool               HadMovedEntity {false};
-            EntityId           MovedEntity {NullEntityId};
-            NGIN::UIntSize     NewRowIndex {kInvalidIndex};
-        };
-
-        [[nodiscard]] RemoveRowResult SwapRemoveRow(
-            NGIN::UIntSize row,
-            const NGIN::Containers::Vector<NGIN::UIntSize>* relocatedColumns = nullptr)
-        {
-            if (row >= m_count)
-            {
-                throw std::out_of_range("Row index out of range.");
-            }
-
-            RemoveRowResult result {};
             const auto lastRow = m_count - 1;
-
-            if (relocatedColumns)
-            {
-                DestroyRowExcept(row, *relocatedColumns);
-            }
-            else
-            {
-                DestroyRow(row);
-            }
+            EntityId moved;
             if (row != lastRow)
             {
-                result.HadMovedEntity = true;
-                result.MovedEntity    = m_entities[lastRow];
-                result.NewRowIndex    = row;
-
+                moved = m_entities[lastRow];
                 for (NGIN::UIntSize columnIndex = 0; columnIndex < m_columns.Size(); ++columnIndex)
                 {
                     MoveElement(columnIndex, lastRow, row);
                     m_columns[columnIndex].AddedTicks[row]   = m_columns[columnIndex].AddedTicks[lastRow];
                     m_columns[columnIndex].ChangedTicks[row] = m_columns[columnIndex].ChangedTicks[lastRow];
                 }
-                m_entities[row] = result.MovedEntity;
+                m_entities[row] = moved;
             }
-
-            if (m_entities.Size() > 0)
-            {
-                m_entities.PopBack();
-            }
-            --m_count;
-            return result;
+            DiscardLastRow();
+            return moved;
         }
 
         void Reset() noexcept
         {
-            for (NGIN::UIntSize row = 0; row < m_count; ++row)
+            if (m_needsDestruction)
             {
-                DestroyRow(row);
+                for (NGIN::UIntSize row = 0; row < m_count; ++row)
+                {
+                    DestroyRow(row);
+                }
             }
             m_entities.Clear();
             m_count = 0;
@@ -449,28 +451,6 @@ namespace NGIN::ECS
                 return;
             }
             column.Info.Destroy(ComponentPtr(columnIndex, row));
-        }
-
-        void DestroyRowExcept(
-            NGIN::UIntSize row,
-            const NGIN::Containers::Vector<NGIN::UIntSize>& excludedColumns) noexcept
-        {
-            for (NGIN::UIntSize columnIndex = 0; columnIndex < m_columns.Size(); ++columnIndex)
-            {
-                bool excluded = false;
-                for (NGIN::UIntSize index = 0; index < excludedColumns.Size(); ++index)
-                {
-                    if (excludedColumns[index] == columnIndex)
-                    {
-                        excluded = true;
-                        break;
-                    }
-                }
-                if (!excluded)
-                {
-                    DestroyElement(columnIndex, row);
-                }
-            }
         }
 
         void MoveElement(NGIN::UIntSize columnIndex,
@@ -537,12 +517,22 @@ namespace NGIN::ECS
         }
 
     private:
+        friend class Archetype;
+        Archetype*                             m_owner {nullptr};
+        NGIN::UIntSize                         m_index {kInvalidIndex};
         detail::ChunkMemoryResource            m_memory {};
         NGIN::Containers::Vector<Column>       m_columns;
         NGIN::Containers::Vector<EntityId>     m_entities;
         NGIN::UIntSize                         m_count {0};
         NGIN::UIntSize                         m_capacity {0};
+        bool                                   m_needsDestruction {false};
     };
+
+    namespace detail
+    {
+        struct SpawnLayout;
+        struct TransitionPlan;
+    }
 
     class Archetype
     {
@@ -654,15 +644,9 @@ namespace NGIN::ECS
                 m_chunks.Reserve(requiredChunks);
                 while (m_chunks.Size() < requiredChunks)
                 {
-                    m_chunks.EmplaceBack(NGIN::Memory::MakeScoped<Chunk>(
-                        m_components,
-                        chunkCapacity));
+                    AppendChunk(chunkCapacity);
                 }
                 m_reservedChunkFloor = requiredChunks;
-                if (m_nextChunkWithRoom >= m_chunks.Size())
-                {
-                    m_nextChunkWithRoom = 0;
-                }
             }
             catch (...)
             {
@@ -675,162 +659,69 @@ namespace NGIN::ECS
             }
         }
 
-        template<typename Initializer>
-        [[nodiscard]] ArchetypeRowAddress EmplaceRow(EntityId entityId, Initializer&& initializer)
+        [[nodiscard]] ArchetypeRowAddress BeginRow(EntityId entityId)
         {
-            auto [chunkIndex, chunk] = EnsureChunkWithRoom();
-            const auto row = chunk->BeginRow(entityId);
+            auto* chunk = EnsureChunkWithRoom();
+            return {chunk, chunk->BeginRow(entityId)};
+        }
 
-            NGIN::UIntSize completedColumns = 0;
-            try
+        void RemoveVacatedRow(Chunk& chunk, NGIN::UIntSize rowIndex, auto&& onSwap)
+        {
+            const auto chunkIndex = chunk.Index();
+            if (const auto moved = chunk.FillVacatedRow(rowIndex))
             {
-                for (; completedColumns < m_components.Size(); ++completedColumns)
+                onSwap(moved, rowIndex);
+            }
+
+            // All chunks before the cursor are full. A removal can open an
+            // earlier hole, or move a partially filled tail into that hole.
+            if (chunkIndex < m_nextChunkWithRoom)
+            {
+                m_nextChunkWithRoom = chunkIndex;
+            }
+            if (chunk.Count() == 0 && m_chunks.Size() > m_reservedChunkFloor &&
+                m_chunks.Size() > 1)
+            {
+                const auto last = m_chunks.Size() - 1;
+                if (chunkIndex != last)
                 {
-                    initializer(*chunk, chunkIndex, row, completedColumns, m_components[completedColumns]);
+                    m_chunks[chunkIndex] = std::move(m_chunks[last]);
+                    m_chunks[chunkIndex]->m_index = chunkIndex;
                 }
-            } catch (...)
-            {
-                chunk->RollbackNewRow(row, completedColumns);
-                throw;
+                m_chunks.PopBack();
             }
-
-            return ArchetypeRowAddress {chunkIndex, row};
-        }
-
-        template<typename Initializer>
-        [[nodiscard]] ArchetypeRowAddress EmplaceRowInOrder(
-            EntityId entityId,
-            const NGIN::Containers::Vector<NGIN::UIntSize>& columnOrder,
-            Initializer&& initializer)
-        {
-            auto [chunkIndex, chunk] = EnsureChunkWithRoom();
-            const auto row = chunk->BeginRow(entityId);
-
-            NGIN::UIntSize completedColumns = 0;
-            try
-            {
-                for (; completedColumns < columnOrder.Size(); ++completedColumns)
-                {
-                    const auto columnIndex = columnOrder[completedColumns];
-                    initializer(
-                        *chunk,
-                        chunkIndex,
-                        row,
-                        columnIndex,
-                        m_components[columnIndex]);
-                }
-            }
-            catch (...)
-            {
-                chunk->RollbackNewRowInOrder(
-                    row,
-                    columnOrder,
-                    completedColumns);
-                throw;
-            }
-
-            return ArchetypeRowAddress {chunkIndex, row};
-        }
-
-        template<typename RelocatedEntityFn>
-        void RemoveRow(NGIN::UIntSize chunkIndex, NGIN::UIntSize rowIndex, RelocatedEntityFn&& relocatedEntityFn)
-        {
-            RemoveRowImpl(
-                chunkIndex,
-                rowIndex,
-                nullptr,
-                std::forward<RelocatedEntityFn>(relocatedEntityFn));
-        }
-
-        template<typename RelocatedEntityFn>
-        void RemoveRowAfterRelocation(
-            NGIN::UIntSize chunkIndex,
-            NGIN::UIntSize rowIndex,
-            const NGIN::Containers::Vector<NGIN::UIntSize>& relocatedColumns,
-            RelocatedEntityFn&& relocatedEntityFn)
-        {
-            RemoveRowImpl(
-                chunkIndex,
-                rowIndex,
-                &relocatedColumns,
-                std::forward<RelocatedEntityFn>(relocatedEntityFn));
         }
 
     private:
-        template<typename RelocatedEntityFn>
-        void RemoveRowImpl(
-            NGIN::UIntSize chunkIndex,
-            NGIN::UIntSize rowIndex,
-            const NGIN::Containers::Vector<NGIN::UIntSize>* relocatedColumns,
-            RelocatedEntityFn&& relocatedEntityFn)
+        friend class World;
+
+        void AppendChunk(NGIN::UIntSize capacity)
         {
-            auto* chunk = GetChunk(chunkIndex);
-            if (!chunk)
-            {
-                throw std::out_of_range("Chunk index out of range.");
-            }
-
-            const auto rowResult = chunk->SwapRemoveRow(rowIndex, relocatedColumns);
-            if (rowResult.HadMovedEntity)
-            {
-                relocatedEntityFn(rowResult.MovedEntity, chunkIndex, rowResult.NewRowIndex);
-            }
-
-            if (chunk->Count() == 0)
-            {
-                if (m_chunks.Size() > m_reservedChunkFloor &&
-                    m_chunks.Size() > 1)
-                {
-                    const auto lastChunkIndex = m_chunks.Size() - 1;
-                    if (chunkIndex != lastChunkIndex)
-                    {
-                        m_chunks[chunkIndex] = std::move(m_chunks[lastChunkIndex]);
-                        auto* movedChunk = m_chunks[chunkIndex].Get();
-                        for (NGIN::UIntSize row = 0; row < movedChunk->Count(); ++row)
-                        {
-                            relocatedEntityFn(movedChunk->EntityAt(row), chunkIndex, row);
-                        }
-                    }
-                    m_chunks.PopBack();
-                }
-                else if (chunkIndex < m_nextChunkWithRoom)
-                {
-                    m_nextChunkWithRoom = chunkIndex;
-                }
-                if (m_nextChunkWithRoom >= m_chunks.Size())
-                {
-                    m_nextChunkWithRoom = 0;
-                }
-            }
+            auto chunk = NGIN::Memory::MakeScoped<Chunk>(m_components, capacity);
+            chunk->m_owner = this;
+            chunk->m_index = m_chunks.Size();
+            m_chunks.EmplaceBack(std::move(chunk));
         }
 
-        [[nodiscard]] std::pair<NGIN::UIntSize, Chunk*> EnsureChunkWithRoom()
+        [[nodiscard]] Chunk* EnsureChunkWithRoom()
         {
-            const auto chunkCount = m_chunks.Size();
-            auto index = m_nextChunkWithRoom;
-            for (NGIN::UIntSize tried = 0; tried < chunkCount; ++tried)
+            while (m_nextChunkWithRoom < m_chunks.Size())
             {
-                auto* chunk = m_chunks[index].Get();
+                auto* chunk = m_chunks[m_nextChunkWithRoom].Get();
                 if (chunk->HasRoom())
                 {
-                    m_nextChunkWithRoom = index;
-                    return {index, chunk};
+                    return chunk;
                 }
-                if (++index == chunkCount)
-                {
-                    index = 0;
-                }
+                ++m_nextChunkWithRoom;
             }
-
-            auto chunk = NGIN::Memory::MakeScoped<Chunk>(
-                m_components,
-                ComputeCapacityForChunkBytes(kDefaultChunkBytes));
-            m_chunks.EmplaceBack(std::move(chunk));
-            m_nextChunkWithRoom = m_chunks.Size() - 1;
-            return {m_nextChunkWithRoom, m_chunks[m_nextChunkWithRoom].Get()};
+            AppendChunk(ComputeCapacityForChunkBytes(kDefaultChunkBytes));
+            return m_chunks[m_nextChunkWithRoom].Get();
         }
 
     private:
+        const detail::SpawnLayout*                              m_validatedLayout {nullptr};
+        TypeId                                                  m_lastTransitionType {0};
+        const detail::TransitionPlan*                           m_lastTransition {nullptr};
         ArchetypeSignature                                      m_signature;
         NGIN::Containers::Vector<ComponentInfo>                 m_components;
         NGIN::Containers::Vector<NGIN::Memory::Scoped<Chunk>>   m_chunks;

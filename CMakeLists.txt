@@ -52,8 +52,8 @@ endfunction()
 #-------------------------------------------------------------------------------
 # Locate NGIN.Base
 #-------------------------------------------------------------------------------
-if(NOT TARGET NGIN::Base)
-  find_package(NGINBase CONFIG QUIET)
+if(NOT TARGET NGIN::Base::Foundation)
+  find_package(NGINBase CONFIG QUIET COMPONENTS Foundation)
   if(NOT NGINBase_FOUND)
     set(_base_dir "${CMAKE_CURRENT_LIST_DIR}/../NGIN.Base")
     if(EXISTS "${_base_dir}/CMakeLists.txt")

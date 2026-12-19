@@ -118,3 +118,15 @@ TEST_CASE("Cached component additions still reject type ID collisions",
     CHECK(world.Remove<PODType>(first));
     CHECK_THROWS_AS(world.Add<PODType>(second, PODType {}), std::invalid_argument);
 }
+
+TEST_CASE("Spawn layout caches reject incompatible component IDs",
+          "[ECS][TypeRegistry]")
+{
+    NGIN::ECS::World world;
+    const auto entity = world.Spawn(PODType {42, 0});
+    CHECK_THROWS_AS((void)world.Spawn(OtherType {}), std::logic_error);
+    CHECK_THROWS_AS((void)world.Spawn(PODType {}, OtherType {}), std::logic_error);
+    CHECK_THROWS_AS(world.Set(entity, OtherType {}), std::logic_error);
+    CHECK(world.Get<PODType>(entity).a == 42);
+    CHECK(world.AliveCount() == 1);
+}

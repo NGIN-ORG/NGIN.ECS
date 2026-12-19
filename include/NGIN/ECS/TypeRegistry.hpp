@@ -199,6 +199,11 @@ namespace NGIN::ECS
             return info;
         }
 
+        // Add and Set accept an optional explicit component type. Preserve
+        // exact type checking when supplied, including for deferred commands.
+        template<typename T, typename Value>
+        using ComponentFor = std::remove_cvref_t<std::conditional_t<std::is_void_v<T>, Value, T>>;
+
         template<typename T, typename... Others>
         inline constexpr bool IsDifferentFromAll =
             (!std::is_same_v<std::remove_cvref_t<T>, std::remove_cvref_t<Others>> && ...);

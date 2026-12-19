@@ -1,6 +1,5 @@
 #include <NGIN/ECS/Simulation.hpp>
 
-#include <cstddef>
 #include <iostream>
 
 namespace Demo
@@ -38,9 +37,7 @@ int main()
     });
 
     (void)update.System("Counter", [](Query<Read<PlayerTag>>& query) {
-      NGIN::UIntSize total = 0;
-      query.ForEach([&](auto) { ++total; });
-      std::cout << "PlayerTag count: " << static_cast<std::size_t>(total) << "\n";
+      std::cout << "PlayerTag count: " << query.Count() << "\n";
     });
 
     (void)simulation.Step(FrameInfo {.DeltaTime = 1.0 / 60.0});

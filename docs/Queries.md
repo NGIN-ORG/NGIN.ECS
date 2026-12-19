@@ -50,6 +50,20 @@ Useful row operations are:
 
 Acquiring a mutable component automatically marks it changed.
 
+## Count Matches Or Check For One
+
+```cpp
+Query<With<Enemy>, Without<Dead>> enemies {world};
+bool inCombat = enemies.Any();
+NGIN::UIntSize remaining = enemies.Count();
+```
+
+`Any()` stops at the first match. `Count()` sums chunk sizes for dense queries.
+With `Added` or `Changed`, both methods test row versions directly without
+building a list of matching rows. Neither method marks components changed,
+even for `Write<T>`. Each call refreshes the query plan if needed and updates
+`LastRunStats()`. For `Any()`, `RowsVisited` is zero or one.
+
 ## Use Queries In Systems
 
 The schedule supplies and caches a query parameter for you:
@@ -58,8 +72,8 @@ The schedule supplies and caches a query parameter for you:
 schedule.System(
     "Count enemies",
     [](Query<With<Enemy>, Without<Dead>>& enemies) {
-        NGIN::UIntSize count = 0;
-        enemies.ForEach([&](auto) { ++count; });
+        const auto count = enemies.Count();
+        // Update the HUD with count.
     });
 ```
 

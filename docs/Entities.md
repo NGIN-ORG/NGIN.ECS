@@ -33,7 +33,7 @@ if (const Position* position = world.TryGet<Position>(hero))
 }
 
 world.GetMutable<Health>(hero).Value -= 10;
-world.Set<Position>(hero, Position {12.0f, 5.0f});
+world.Set(hero, Position {12.0f, 5.0f});
 ```
 
 `GetMutable`, `TryGetMutable`, and `Set` mark the component as changed. You do
@@ -45,10 +45,14 @@ Adding or removing a component moves the entity to storage with a different
 shape:
 
 ```cpp
-world.Add<Poisoned>(hero, Poisoned {.DamagePerSecond = 2});
-world.Remove<Poisoned>(hero);
+world.Add(hero, Poisoned {.DamagePerSecond = 2});
+(void)world.Remove<Poisoned>(hero);
 world.Despawn(hero);
 ```
+
+`Add` and `Set` infer the component type from the value. You can also spell it
+explicitly with `world.Add<Poisoned>(hero, poison)`. Use `Add` when the component
+is absent and `Set` when it is already present.
 
 Use these operations directly when no query is active. Inside systems or query
 callbacks, record [deferred commands](Commands.md) instead.

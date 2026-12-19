@@ -68,3 +68,54 @@ TEST_CASE("World reservations preserve capacity through reuse",
     CHECK(world.Stats().Chunks == reservedChunks);
     CHECK(world.Get<Transform>(entities[4096]).x == 7.0f);
 }
+
+TEST_CASE("Spawn layouts follow argument order across worlds and clear",
+          "[ECS][WorldSpawn][Cache]")
+{
+    NGIN::ECS::World world;
+    NGIN::ECS::World other;
+    (void)other.Spawn(PlayerTag {});
+    const auto first = world.Spawn(Transform {3, 0, 0}, Velocity {4, 0, 0});
+    const auto second = world.Spawn(Velocity {5, 0, 0}, Transform {6, 0, 0});
+    const auto foreign = other.Spawn(Velocity {7, 0, 0}, Transform {8, 0, 0});
+    CHECK(world.Stats().Archetypes == 1U);
+    CHECK(world.Get<Velocity>(first).vx == 4);
+    CHECK(world.Get<Transform>(second).x == 6);
+    CHECK(other.Get<Velocity>(foreign).vx == 7);
+
+    world.Clear();
+    const auto batch = world.SpawnBatch(3, Velocity {9, 0, 0}, Transform {10, 0, 0});
+    CHECK_FALSE(world.IsAlive(first));
+    CHECK_FALSE(world.IsAlive(second));
+    CHECK(world.Get<Velocity>(batch[0]).vx == 9);
+    CHECK(world.Get<Transform>(batch[1]).x == 10);
+}
+
+TEST_CASE("Partial holes and swapped tail chunks remain addressable",
+          "[ECS][WorldSpawn][Chunk]")
+{
+    using namespace NGIN::ECS;
+    World world;
+    constexpr auto rows = kDefaultChunkBytes /
+        (sizeof(EntityId) + sizeof(Transform) + 2 * sizeof(NGIN::UInt64));
+    const auto ids = world.SpawnBatch(3 * rows, Transform {1, 0, 0});
+    REQUIRE(world.Stats().Chunks == 3);
+    world.Despawn(ids[0]);
+    const auto replacement = world.Spawn(Transform {2, 0, 0});
+    CHECK(world.Stats().Chunks == 3);
+    CHECK_FALSE(world.IsAlive(ids[0]));
+    world.Despawn(replacement);
+    for (NGIN::UIntSize index = 1; index < rows; ++index)
+    {
+        world.Despawn(ids[index]);
+    }
+    REQUIRE(world.Stats().Chunks == 2);
+    for (NGIN::UIntSize index = 2 * rows; index < 3 * rows; ++index)
+    {
+        world.Add(ids[index], Velocity {3, 0, 0});
+        REQUIRE(world.Get<Transform>(ids[index]).x == 1);
+    }
+    CHECK(world.AliveCount() == 2 * rows);
+    CHECK(world.Get<Transform>(ids[rows]).x == 1);
+    CHECK(world.Get<Velocity>(ids[3 * rows - 1]).vx == 3);
+}

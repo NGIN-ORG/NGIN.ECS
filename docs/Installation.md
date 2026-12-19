@@ -1,6 +1,6 @@
 # Installation
 
-NGIN.ECS needs CMake 3.20+, a C++23 compiler, and NGIN.Base 0.1.x. Choose one
+NGIN.ECS needs CMake 3.20+, a C++23 compiler, and the Foundation component of NGIN.Base 0.1.x. Choose one
 of the following setups.
 
 ## Installed Package
@@ -41,7 +41,7 @@ add_subdirectory(path/to/NGIN.ECS)
 target_link_libraries(MyGame PRIVATE NGIN::ECS)
 ```
 
-If `NGIN::Base` does not already exist, ECS looks for an installed NGIN.Base
+If `NGIN::Base::Foundation` does not already exist, ECS looks for an installed NGIN.Base
 and then for a sibling `NGIN.Base` source directory.
 
 ## NGIN Workspace
@@ -72,5 +72,5 @@ int main()
 }
 ```
 
-The library is static and depends only on `NGIN::Base`; it does not bring in
-NGIN.Core or NGIN.Reflection.
+The static library links `NGIN::Base::Foundation`. A Foundation-only install
+of NGIN.Base is sufficient. NGIN.Core and NGIN.Reflection remain optional.

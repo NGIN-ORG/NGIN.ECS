@@ -310,3 +310,28 @@ TEST_CASE("Flush failures at every position preserve only the completed prefix",
               static_cast<NGIN::UInt64>(1 + failingIndex));
     }
 }
+
+TEST_CASE("Add and Set infer component types for live and deferred targets",
+          "[ECS][Commands]")
+{
+    using namespace NGIN::ECS;
+    World world;
+    Commands commands;
+    const auto live = world.Spawn(Position {1});
+    const auto pending = commands.Spawn(Position {2});
+    const Velocity velocity {4};
+    commands.Add(live, velocity);
+    const Position position {3};
+    commands.Set(live, position);
+    commands.Add(pending, MoveOnly {5});
+    commands.Set(pending, Position {6});
+    commands.Flush(world);
+    CHECK(world.Get<Velocity>(live).value == 4);
+    CHECK(world.Get<Position>(live).value == 3);
+    Query<Read<Position>, Read<MoveOnly>> result {world};
+    REQUIRE(result.Count() == 1);
+    result.ForEach([](auto row) {
+        CHECK(row.template Get<Position>().value == 6);
+        CHECK(*row.template Get<MoveOnly>().Value == 5);
+    });
+}

@@ -50,9 +50,9 @@ const T* TryGet<T>(EntityId) const;
 T* TryGetMutable<T>(EntityId);
 const T& Get<T>(EntityId) const;
 T& GetMutable<T>(EntityId);
-void Add<T>(EntityId, T value);
+void Add(EntityId, T value);
 bool Remove<T>(EntityId);
-void Set<T>(EntityId, T value);
+void Set(EntityId, T value);
 void MarkChanged<T>(EntityId);
 
 UInt64 CurrentChangeVersion() const;
@@ -62,12 +62,18 @@ UInt64 SchemaGeneration() const;
 WorldStats Stats() const;
 ```
 
+`World` and `Commands` infer the component type in `Add` and `Set`. Explicit
+`Add<T>` and `Set<T>` calls still require the value to match `T`.
+
 See [Entities](Entities.md) and [Change detection](ChangeDetection.md).
 
 ## Queries
 
 ```cpp
 Query<Write<Position>, Read<Velocity>, Without<Frozen>> query {world};
+
+bool hasMovers = query.Any();
+NGIN::UIntSize movers = query.Count();
 
 query.ForEach([](auto row) {
     EntityId entity = row.Entity();
@@ -96,9 +102,9 @@ See [Queries](Queries.md).
 ```cpp
 DeferredEntity pending = commands.Spawn(components...);
 commands.Despawn(entityOrPending);
-commands.Add<T>(entityOrPending, value);
+commands.Add(entityOrPending, value);
 commands.Remove<T>(entityOrPending);
-commands.Set<T>(entityOrPending, value);
+commands.Set(entityOrPending, value);
 commands.Size();
 commands.Reserve(operationCount);
 commands.Clear();
