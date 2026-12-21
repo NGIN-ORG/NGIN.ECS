@@ -25,10 +25,21 @@ This structure-of-arrays layout lets a movement query stream through the two
 columns it needs without loading unrelated component data.
 
 Chunks target 64 KiB of entity, component, and version capacity. A row too
-large for that target gets a one-row chunk. The added and changed columns
-share a single allocation. Scheduled change filters can allocate extra storage
-beyond this target. Each distinct scheduled `Added<T>` or `Changed<T>` filter
-uses four bytes per row of capacity in a chunk containing `T`. Systems share
+large for that target gets a one-row chunk. Each chunk reserves one block
+for its added and changed versions. New rows with identical versions share
+one value in the column summary. Spawning 1,000 entities together can
+therefore avoid writing 1,000 identical timestamps.
+
+A different version arriving through spawn or migration expands just the
+affected version column into the reserved space. A writable query prepares
+the changed versions once per chunk before the callback. Only mutable
+access or an explicit mark changes a row's version. The first write can
+therefore cost more than subsequent writes. When an empty chunk is reused,
+the first row establishes fresh summaries.
+
+Scheduled change filters can allocate extra storage beyond this target.
+Each distinct scheduled `Added<T>` or `Changed<T>` filter uses four bytes
+per row of capacity in a chunk containing `T`. Systems share
 that storage. Empty reservations defer this allocation until first use.
 A chunk that empties retains its arrays for reuse.
 

@@ -53,6 +53,11 @@ storage in bytes before warmup and after the final sample, and a checksum.
 Each workload has one warmup and 15 measured samples. Validation runs after
 each sample outside the timed region. The executable fails if a check fails.
 
+- `spawn.reserved` and `spawn.reserved.batch` create 100,000 actors with two
+  data components and one tag. The warmup populates reserved chunks and
+  the free list. Samples include returning the IDs. Despawn, component checks
+  and version checks run outside the timer. Compare with `ngin.spawn` and
+  `ngin.spawn.batch`, which include world construction and teardown.
 - `migration` adds velocity to 100,000 actors, then removes it from each.
   Each sample times all 200,000 transitions with both archetypes reserved.
   `migration.tracked` registers scheduled addition and change filters on
@@ -359,3 +364,49 @@ migration. After both reserved archetypes had held rows, the figures were
 3,207,232 and 1,603,616 bytes. The typical frame's total estimated chunk
 storage fell from 12,956,832 to 12,145,904 bytes. These figures measure
 capacity reported by `World::Stats()` and exclude allocator and metadata costs.
+
+## Spawn performance with uniform versions
+
+The table compares the ECS before the spawn regression (A), the compact
+tracking checkpoint (B) and the uniform version implementation (C). All three
+ran the same benchmark sources with GCC 15.2.0, Release `-O3 -DNDEBUG`,
+NGIN.Base `3f184f0` and logical CPUs 0–23 on the i7-13700KF under WSL2.
+Each entry is the median of four process medians, in microseconds, in
+A B C C B A B C A A C B order. Lower is faster.
+
+| Workload | A · d4853f7 | B · 040e9cd | C · uniform versions |
+| --- | ---: | ---: | ---: |
+| Individual spawn including teardown | 2,572.5 | 2,897.5 | 2,586.0 |
+| Batch spawn including teardown | 1,736.5 | 1,927.5 | 827.5 |
+| Individual spawn into reserved chunks | 861.3 | 945.3 | 777.9 |
+| Batch spawn into reserved chunks | 445.3 | 407.5 | 256.5 |
+| Spawn and add velocity including teardown | 2,414.0 | 2,251.5 | 2,189.5 |
+| 200,000 reserved transitions | 2,747.2 | 2,588.5 | 2,386.8 |
+| Same transitions with two scheduled filters | 3,165.8 | 3,065.1 | 2,781.4 |
+| Typical serial step | 547.6 | 503.4 | 484.5 |
+| High-churn serial step | 714.3 | 645.5 | 633.1 |
+| Typical eight-worker step | 569.1 | 562.4 | 571.6 |
+
+All `ECSFrameBenchmarks` checksums matched across builds. The native harness
+flagged ten of twelve individual spawn processes and eight of twelve batch
+spawn processes as noisy. Use the reserved cases to assess reuse separately
+from allocation and teardown. The parallel step varied by more than the
+difference between B and C across runs.
+
+A separate repeat of the native spawn measurements used 16 process medians
+per build, repeating the same order four times. Individual spawn measured
+2,584, 2,979 and 2,507.5 µs for A, B and C respectively. Batch spawn measured
+1,657, 1,874.5 and 848 µs. Individual spawn recovered to roughly A's level.
+The larger batch improvement held across both comparisons.
+
+Uniform versions avoid filling the reserved tick arrays at spawn. The first
+write can pay for initializing a changed column. A separate local probe timed
+a 100,000-entity batch followed by a row query that added velocity to position.
+The median first update rose from 126 to 160 µs, while spawn and update
+together fell from 1,261 to 768 µs. The probe excluded teardown and used
+four process medians per build with one warmup and 15 samples per process.
+
+B and C both reported 12,145,904 bytes of estimated chunk storage for the
+typical frame. Scheduled tracking still used 1,603,616 bytes after both
+reserved migration archetypes had held rows. The estimate excludes metadata,
+including the two new flags per component column.

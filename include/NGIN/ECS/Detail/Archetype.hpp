@@ -160,7 +160,7 @@ namespace NGIN::ECS
             try
             {
                 // One allocation holds both contiguous tick arrays for all columns.
-                // Every live row is initialized by spawn or relocation.
+                // Uniform columns use their summary until the first distinct tick.
                 if (components.Size())
                 {
                     m_tickBytes = CheckedMultiply(CheckedMultiply(2 * sizeof(NGIN::UInt64), capacity),
@@ -286,22 +286,26 @@ namespace NGIN::ECS
 
         [[nodiscard]] NGIN::UInt64 AddedTick(NGIN::UIntSize columnIndex, NGIN::UIntSize row) const noexcept
         {
-            return m_columns[columnIndex].AddedTicks[row];
+            return m_columns[columnIndex].AddedAt(row);
         }
 
         [[nodiscard]] NGIN::UInt64 ChangedTick(NGIN::UIntSize columnIndex, NGIN::UIntSize row) const noexcept
         {
-            return m_columns[columnIndex].ChangedTicks[row];
+            return m_columns[columnIndex].ChangedAt(row);
         }
 
         [[nodiscard]] const NGIN::UInt64* AddedTickData(NGIN::UIntSize columnIndex) const noexcept
         {
-            return m_columns[columnIndex].AddedTicks;
+            const auto& column = m_columns[columnIndex];
+            column.MaterializeAdded(m_count);
+            return column.AddedTicks;
         }
 
         [[nodiscard]] const NGIN::UInt64* ChangedTickData(NGIN::UIntSize columnIndex) const noexcept
         {
-            return m_columns[columnIndex].ChangedTicks;
+            const auto& column = m_columns[columnIndex];
+            column.MaterializeChanged(m_count);
+            return column.ChangedTicks;
         }
 
     private:
@@ -335,7 +339,7 @@ namespace NGIN::ECS
             versions.LatestSequence = 0;
             for (NGIN::UIntSize row = 0; row < m_count; ++row)
             {
-                const auto initial = !filter.Changed || column.ChangedTicks[row] != 0 ? 1U : 0U;
+                const auto initial = !filter.Changed || column.ChangedAt(row) != 0 ? 1U : 0U;
                 versions.Store(row, initial);
                 versions.LatestSequence |= initial;
             }
@@ -359,15 +363,42 @@ namespace NGIN::ECS
             {
                 return (Changed ? column.Changed : column.Added).Load(row);
             }
-            return Changed ? column.ChangedTicks[row] : column.AddedTicks[row];
+            return Changed ? column.ChangedAt(row) : column.AddedAt(row);
+        }
+
+        // Find the matching prefix without checking the clock representation
+        // inside the common compact-sequence scan.
+        template<bool Changed>
+        [[nodiscard]] NGIN::UIntSize MatchingPrefix(NGIN::UIntSize index, NGIN::UIntSize count,
+                                                    NGIN::UInt64 baseline, bool scheduled) const noexcept
+        {
+            const auto& column = m_columns[index];
+            const auto& versions = Changed ? column.Changed : column.Added;
+            if (scheduled && !versions.High)
+            {
+                // Compact sequences are widened before the first carry.
+                const auto* begin = versions.Sequence.get();
+                const auto* end = std::find_if(begin, begin + count,
+                    [baseline](NGIN::UInt32 tick) { return tick <= baseline; });
+                return static_cast<NGIN::UIntSize>(end - begin);
+            }
+            if (!scheduled && !(Changed ? column.DenseChanged : column.DenseAdded))
+            {
+                return detail::TickIsAfter(versions.Latest, baseline) ? count : 0;
+            }
+            NGIN::UIntSize row = 0;
+            while (row < count && detail::TickIsAfter(FilterTick<Changed>(index, row, scheduled), baseline))
+            {
+                ++row;
+            }
+            return row;
         }
 
         void InitializeRowTicks(NGIN::UIntSize index, NGIN::UIntSize row,
                                 NGIN::UInt64 tick, NGIN::UInt64 sequence) noexcept
         {
             auto& column = m_columns[index];
-            column.AddedTicks[row] = tick;
-            column.ChangedTicks[row] = 0;
+            column.AppendTicks(row, 1, tick);
             column.Added.Latest = tick;
             if (column.Added.Sequence) [[unlikely]]
             {
@@ -384,8 +415,7 @@ namespace NGIN::ECS
                              NGIN::UInt64 tick, NGIN::UInt64 sequence) noexcept
         {
             auto& column = m_columns[index];
-            std::fill_n(column.AddedTicks + row, count, tick);
-            std::fill_n(column.ChangedTicks + row, count, 0);
+            column.AppendTicks(row, count, tick);
             column.Added.Record(row, count, tick, sequence);
             if (column.Changed.Sequence)
             {
@@ -395,6 +425,18 @@ namespace NGIN::ECS
 
         void SetChangedTick(NGIN::UIntSize columnIndex, NGIN::UIntSize row,
                             NGIN::UInt64 tick, NGIN::UInt64 sequence) noexcept
+        {
+            PrepareWrite(columnIndex);
+            SetPreparedChangedTick(columnIndex, row, tick, sequence);
+        }
+
+        void PrepareWrite(NGIN::UIntSize index) noexcept
+        {
+            m_columns[index].MaterializeChanged(m_count);
+        }
+
+        void SetPreparedChangedTick(NGIN::UIntSize columnIndex, NGIN::UIntSize row,
+                                    NGIN::UInt64 tick, NGIN::UInt64 sequence) noexcept
         {
             auto& column = m_columns[columnIndex];
             column.ChangedTicks[row] = tick;
@@ -411,6 +453,7 @@ namespace NGIN::ECS
                                  NGIN::UInt64 sequence) noexcept
         {
             auto& column = m_columns[columnIndex];
+            column.MaterializeChanged(m_count);
             std::fill_n(column.ChangedTicks + firstRow, count, tick);
             column.Changed.Record(firstRow, count, tick, sequence);
         }
@@ -469,16 +512,14 @@ namespace NGIN::ECS
                 {
                     source.Info.Migrate(output.Data, destinationRow, source.Data, row, last);
                 }
-                const auto added = source.AddedTicks[row];
-                const auto changed = source.ChangedTicks[row];
-                output.AddedTicks[destinationRow] = added;
-                output.ChangedTicks[destinationRow] = changed;
+                const auto added = source.AddedAt(row);
+                const auto changed = source.ChangedAt(row);
+                output.AppendTicks(destinationRow, 1, added, changed);
                 output.Added.Import(source.Added, row, destinationRow, last, added);
                 output.Changed.Import(source.Changed, row, destinationRow, last, changed);
                 if (row != last)
                 {
-                    source.AddedTicks[row] = source.AddedTicks[last];
-                    source.ChangedTicks[row] = source.ChangedTicks[last];
+                    source.MoveTicks(last, row);
                 }
             }
             if constexpr (!Adding)
@@ -634,6 +675,74 @@ namespace NGIN::ECS
             NGIN::UInt64*  ChangedTicks {nullptr};
             Versions       Added;
             Versions       Changed;
+
+            // The common value lives in Latest until rows diverge. Keep the
+            // two clocks independent so a write never touches addition data.
+            mutable bool DenseAdded {false};
+            mutable bool DenseChanged {false};
+
+            [[nodiscard]] NGIN::UInt64 AddedAt(NGIN::UIntSize row) const noexcept
+            {
+                return DenseAdded ? AddedTicks[row] : Added.Latest;
+            }
+
+            [[nodiscard]] NGIN::UInt64 ChangedAt(NGIN::UIntSize row) const noexcept
+            {
+                return DenseChanged ? ChangedTicks[row] : Changed.Latest;
+            }
+
+            void MaterializeAdded(NGIN::UIntSize count) const noexcept
+            {
+                if (!DenseAdded) [[unlikely]]
+                {
+                    std::fill_n(AddedTicks, count, Added.Latest);
+                    DenseAdded = true;
+                }
+            }
+
+            void MaterializeChanged(NGIN::UIntSize count) const noexcept
+            {
+                if (!DenseChanged) [[unlikely]]
+                {
+                    std::fill_n(ChangedTicks, count, Changed.Latest);
+                    DenseChanged = true;
+                }
+            }
+
+            void AppendTicks(NGIN::UIntSize row, NGIN::UIntSize count, NGIN::UInt64 added,
+                             NGIN::UInt64 changed = 0) noexcept
+            {
+                if (row == 0)
+                {
+                    DenseAdded = false;
+                    DenseChanged = false;
+                    Added.Latest = added;
+                    Changed.Latest = changed;
+                    return;
+                }
+                if (DenseAdded || Added.Latest != added)
+                {
+                    MaterializeAdded(row);
+                    std::fill_n(AddedTicks + row, count, added);
+                }
+                if (DenseChanged || Changed.Latest != changed)
+                {
+                    MaterializeChanged(row);
+                    std::fill_n(ChangedTicks + row, count, changed);
+                }
+            }
+
+            void MoveTicks(NGIN::UIntSize from, NGIN::UIntSize to) noexcept
+            {
+                if (DenseAdded)
+                {
+                    AddedTicks[to] = AddedTicks[from];
+                }
+                if (DenseChanged)
+                {
+                    ChangedTicks[to] = ChangedTicks[from];
+                }
+            }
         };
 
         void DestroyElement(NGIN::UIntSize columnIndex, NGIN::UIntSize row) noexcept
@@ -654,8 +763,7 @@ namespace NGIN::ECS
                 column.Info.RelocateConstruct(data + row * column.Info.Size,
                                               data + last * column.Info.Size);
             }
-            column.AddedTicks[row] = column.AddedTicks[last];
-            column.ChangedTicks[row] = column.ChangedTicks[last];
+            column.MoveTicks(last, row);
             column.Added.SwapRemove(last, row);
             column.Changed.SwapRemove(last, row);
         }

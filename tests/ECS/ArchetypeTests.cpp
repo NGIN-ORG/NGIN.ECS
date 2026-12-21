@@ -197,3 +197,33 @@ TEST_CASE("Chunk sizing handles oversized rows and invalid capacities", "[ECS][A
         std::bad_array_new_length);
 }
 
+
+TEST_CASE("Raw tick columns expose uniform and mixed rows independently", "[ECS][Archetype]")
+{
+    using namespace NGIN::ECS;
+    NGIN::Containers::Vector<ComponentInfo> components;
+    components.EmplaceBack(DescribeComponent<Tag>());
+    Chunk chunk {components, 4};
+    for (NGIN::UIntSize row = 0; row < 3; ++row)
+    {
+        REQUIRE(chunk.BeginRow(detail::MakeEntityId(row, 1)) == row);
+        chunk.InitializeRowTicks(0, row, 7, 1);
+    }
+    const auto* additions = chunk.AddedTickData(0);
+    chunk.SetChangedTick(0, 1, 8, 2);
+    const auto* changes = chunk.ChangedTickData(0);
+    for (NGIN::UIntSize row = 0; row < 3; ++row)
+    {
+        CHECK(additions[row] == 7);
+        CHECK(changes[row] == (row == 1 ? 8 : 0));
+    }
+    REQUIRE(chunk.BeginRow(detail::MakeEntityId(3, 1)) == 3);
+    chunk.InitializeRowTicks(0, 3, 9, 3);
+    CHECK(chunk.AddedTickData(0)[3] == 9);
+    CHECK(chunk.ChangedTickData(0)[3] == 0);
+    chunk.Reset();
+    REQUIRE(chunk.BeginRow(detail::MakeEntityId(0, 2)) == 0);
+    chunk.InitializeRowTicks(0, 0, 10, 4);
+    CHECK(chunk.ChangedTickData(0)[0] == 0);
+    CHECK(chunk.AddedTickData(0)[0] == 10);
+}

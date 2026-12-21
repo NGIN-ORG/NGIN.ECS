@@ -726,3 +726,33 @@ TEST_CASE("Stage sequences widen without losing changes or resurrecting old rows
     CHECK(added == 5000);
     CHECK(seen.size() == 5000);
 }
+
+TEST_CASE("Scheduled change filters intersect prefixes and later scattered matches",
+          "[ECS][Schedule][ChangeDetection]")
+{
+    using namespace NGIN::ECS;
+    World world;
+    Schedule schedule;
+    SerialExecutor executor;
+    const auto ids = world.SpawnBatch(6, A {}, B {});
+    std::vector<EntityId> seen;
+    (void)schedule.System("Observe", [&](Query<Changed<A>, Changed<B>>& both) {
+        seen.clear();
+        both.ForEach([&](auto row) { seen.push_back(row.Entity()); });
+    });
+    const auto context = AdvanceContext(world);
+    (void)schedule.Run(world, executor, context);
+    CHECK(seen.empty());
+    for (auto index : {0U, 1U, 2U, 4U, 5U})
+    {
+        world.MarkChanged<A>(ids[index]);
+    }
+    for (auto index : {0U, 2U, 3U, 5U})
+    {
+        world.MarkChanged<B>(ids[index]);
+    }
+    (void)schedule.Run(world, executor, context);
+    CHECK(seen == std::vector<EntityId> {ids[0], ids[2], ids[5]});
+    (void)schedule.Run(world, executor, context);
+    CHECK(seen.empty());
+}

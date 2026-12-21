@@ -543,7 +543,7 @@ namespace NGIN::ECS
             const auto physicalRow = PhysicalRow(logicalIndex);
             if constexpr (detail::HasWriteV<Component, Terms...>)
             {
-                m_chunk->SetChangedTick(columnIndex, physicalRow, m_markTick, m_sequence);
+                m_chunk->SetPreparedChangedTick(columnIndex, physicalRow, m_markTick, m_sequence);
                 return *m_chunk->ComponentAt<Component>(columnIndex, physicalRow);
             }
             else
@@ -591,7 +591,7 @@ namespace NGIN::ECS
                 detail::AccessTermIndex<Component, 0, Terms...>::Value;
             static_assert(termIndex < sizeof...(Terms));
             const auto columnIndex = m_termColumns[termIndex];
-            m_chunk->SetChangedTick(columnIndex, PhysicalRow(logicalIndex), m_markTick, m_sequence);
+            m_chunk->SetPreparedChangedTick(columnIndex, PhysicalRow(logicalIndex), m_markTick, m_sequence);
         }
 
     private:
@@ -607,6 +607,19 @@ namespace NGIN::ECS
               m_sequence(sequence),
               m_termColumns(termColumns)
         {
+            // Prepare each writable column once. The row loop still marks
+            // only the values the callback actually acquires for writing.
+            [[maybe_unused]] NGIN::UIntSize index = 0;
+            (PrepareTerm<Terms>(termColumns[index++]), ...);
+        }
+
+        template<typename Term>
+        void PrepareTerm(NGIN::UIntSize column) noexcept
+        {
+            if constexpr (detail::IsWriteForV<typename Term::Type, Term>)
+            {
+                m_chunk->PrepareWrite(column);
+            }
         }
 
         [[nodiscard]] NGIN::UIntSize PhysicalRow(NGIN::UIntSize logicalIndex) const noexcept
@@ -1047,17 +1060,26 @@ namespace NGIN::ECS
             return PassesFiltersImpl<false>(chunk, row, columns, std::index_sequence_for<Terms...> {});
         }
 
+        template<typename Term>
+        void RestrictPrefix(const Chunk& chunk, NGIN::UIntSize column, NGIN::UIntSize& count) const noexcept
+        {
+            constexpr bool changed = detail::IsChangedForV<typename Term::Type, Term>;
+            if constexpr (changed || detail::IsAddedForV<typename Term::Type, Term>)
+            {
+                const auto baseline = m_scheduled ? m_sinceSequence : m_sinceChangeVersion;
+                count = chunk.MatchingPrefix<changed>(column, count, baseline, m_scheduled);
+            }
+        }
+
         // A null index list means every row passed. Delay materializing
         // indices until the first miss, common after a full-column write.
         [[nodiscard]] const NGIN::Containers::Vector<NGIN::UIntSize>* CollectRows(
             const Chunk& chunk, const Columns& columns,
             NGIN::Containers::Vector<NGIN::UIntSize>& rows) const
         {
-            NGIN::UIntSize firstMiss = 0;
-            while (firstMiss < chunk.Count() && PassesFilters(chunk, firstMiss, columns))
-            {
-                ++firstMiss;
-            }
+            auto firstMiss = chunk.Count();
+            NGIN::UIntSize index = 0;
+            (RestrictPrefix<Terms>(chunk, columns[index++], firstMiss), ...);
             if (firstMiss == chunk.Count())
             {
                 return nullptr;

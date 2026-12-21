@@ -58,6 +58,48 @@ namespace
                   << ",\"checksum\":" << checksum << "}\n";
     }
 
+    // The warmup populates the reserved chunks and free list. Subsequent
+    // samples reuse both, with despawn and value checks outside the timer.
+    void ReservedSpawn(bool batch)
+    {
+        World world;
+        world.ReserveEntities(Population);
+        world.ReserveArchetype<Position, Velocity, Sleeping>(Population);
+        const auto chunks = world.Stats().Chunks;
+        NGIN::Containers::Vector<EntityId> ids;
+        auto run = [&] {
+            if (batch)
+            {
+                ids = world.SpawnBatch(Population, Position {1, 2, 3}, Velocity {4, 5, 6}, Sleeping {});
+            }
+            else
+            {
+                ids.Reserve(Population);
+                for (std::size_t i = 0; i < Population; ++i)
+                {
+                    ids.EmplaceBack(world.Spawn(Position {1, 2, 3}, Velocity {4, 5, 6}, Sleeping {}));
+                }
+            }
+        };
+        auto verify = [&](int) {
+            Require(ids.Size() == Population && world.AliveCount() == Population);
+            Require(world.Stats().Chunks == chunks);
+            Require(Query<Added<Sleeping>> {world}.Count() == Population);
+            Require(!Query<Changed<Position>> {world}.Any());
+            std::uint64_t total = 0;
+            for (const auto id : ids)
+            {
+                Require(world.Get<Position>(id).X == 1 && world.Get<Velocity>(id).Z == 6);
+                total += id.PackedValue();
+            }
+            world.DespawnBatch({ids.data(), ids.Size()});
+            ids.Clear();
+            world.AdvanceChangeVersion();
+            return total;
+        };
+        Measure(batch ? "spawn.reserved.batch" : "spawn.reserved", world, 1, run, verify);
+    }
+
     void Migration(bool tracked)
     {
         World world;
@@ -214,4 +256,6 @@ int main()
     Frame("frame.typical", 256, ExecutionMode::Serial);
     Frame("frame.churn", 4096, ExecutionMode::Serial);
     Frame("frame.parallel", 256, ExecutionMode::DeterministicParallel);
+    ReservedSpawn(false);
+    ReservedSpawn(true);
 }

@@ -139,3 +139,51 @@ TEST_CASE("Change filtering remains correct across tick rollover",
     });
     CHECK(afterRollover == 1U);
 }
+
+TEST_CASE("Uniform ticks survive migration, mixed batches and chunk reuse",
+          "[ECS][ChangeDetection][WorldSpawn]")
+{
+    using namespace NGIN::ECS;
+    World world;
+    world.ReserveArchetype<Transform, Tag>(16);
+    const auto original = world.SpawnBatch(4, Transform {1});
+    world.AdvanceChangeVersion();
+    world.MarkChanged<Transform>(original[1]);
+    world.MarkChanged<Transform>(original[2]);
+
+    // The destination starts with two identical nonzero change stamps.
+    world.Add(original[1], Tag {});
+    world.Add(original[2], Tag {});
+    Query<Changed<Transform>, With<Tag>> changed {world, 1};
+    CHECK(changed.Count() == 2);
+    const auto fresh = world.SpawnBatch(3, Transform {2}, Tag {});
+    Query<Added<Transform>, With<Tag>> added {world, 1};
+    CHECK(added.Count() == 3);
+    CHECK(changed.Count() == 2);
+
+    // Swap a fresh row into a changed row's hole, then migrate it back.
+    REQUIRE(world.Remove<Tag>(original[1]));
+    CHECK(changed.Count() == 1);
+    changed.ForEach([&](auto row) { CHECK(row.Entity() == original[2]); });
+    REQUIRE(world.Remove<Tag>(fresh[2]));
+    CHECK(added.Count() == 2);
+    CHECK(Query<Changed<Transform>> {world, 1}.Count() == 2);
+
+    world.Despawn(original[2]);
+    world.Despawn(fresh[0]);
+    world.Despawn(fresh[1]);
+    world.AdvanceChangeVersion();
+    const auto reused = world.SpawnBatch(5, Transform {3}, Tag {});
+    CHECK(changed.Count() == 0);
+    CHECK(added.Count() == 5);
+    Query<Write<Transform>, With<Tag>> writable {world};
+    writable.ForEach([&](auto row) {
+        if (row.Entity() == reused[3])
+        {
+            row.template Get<Transform>().value = 4;
+        }
+    });
+    CHECK(changed.Count() == 1);
+    changed.ForEach([&](auto row) { CHECK(row.Entity() == reused[3]); });
+    CHECK(added.Count() == 5);
+}
